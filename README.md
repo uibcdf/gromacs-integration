@@ -276,6 +276,56 @@ zero page errors. The receiving checks in Python compared all 26,419
 bonds and all five coordinate sets. All 17 targeted pytest-receptor
 tests passed, with one deprecation warning from a legacy H5MSM control.
 
+## Restarting the same H5MSM from a checkpoint
+
+Apply `patches/766-h5msm-output.patch`, `patches/766-h5msm-inventory.patch`
+and then [the restart patch](patches/766-h5msm-restart.patch) to the pinned
+GitLab revision. Use a one-rank fixed-chemistry run with coordinate-only
+output and the original TPR. When the patched GROMACS saves a checkpoint,
+it flushes the H5MSM and includes the committed row count, the checksums of
+the inputs and last retained row, and the trajectory creation timestamp in
+its checkpoint. The trajectory keeps the regular H5MSM 1.0 root.
+
+Continue with the same paths and `mdrun -cpi run.cpt -append`. The optional
+inventory template already copied to the H5MSM may be omitted. GROMACS
+checks the checkpoint, profile and H5MSM boundary before changing output,
+then rolls back every aligned dataset and the state map to the checkpoint's
+common prefix. Retrying a partial rollback retains that prefix. A repeated
+boundary observation must agree with the stored geometry. Use `-noappend`
+with checkpoints written before the restart patch or to create a new part.
+
+The 187L test continued at steps 20 and 15, with an unmodified tail, with
+an incomplete trailing coordinate row and without an inventory. All three
+cases retained the original inode and produced steps 0, 10, 20, 30 and 40
+with the exact coordinates, cell and times from the uninterrupted TRR.
+The inventory profile retained 38,280 particles, 26,419 bonds and state 0.
+The five negative controls covered a damaged retained row, a shortened
+prefix, a substituted trajectory, a different TPR and a change of output
+format. Each left the existing outputs byte for byte.
+
+The runtime qualification linked the four rebuilt translation units
+against the previously qualified library for the same upstream revision,
+using its original executable. The shared receipt preserves both libraries'
+identities, the patch, the wrapper, one reference trajectory, one recovered
+output and the Recorda journals. A full rebuilt shared prefix is pending.
+The receipt is under
+`/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-h5msm-restart-20261221`.
+
+```bash
+evidence=/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-h5msm-restart-20261221
+export PYTHONPATH="$molsysmt_checkout"
+mkdir -p "$run_dir/recorda"
+export RECORDA_JOURNAL_DIR="$run_dir/recorda"
+python -B "$integration_checkout/qualification/verify_187l_h5msm_restart.py" \
+    "$evidence/gmx-restart-check" "$evidence/coordinates.tpr" \
+    "$evidence/coordinates.h5msm-template" \
+    "$molsysmt_checkout/molsysmt/data/gromacs/187l.tpr" "$run_dir/restart"
+```
+
+Run with a MolSysMT source build that accepts TPX 140. To qualify an
+independent rebuild, pass the absolute path to its `bin/gmx_d` as the
+first argument to the same control.
+
 ## Native TPX 140 receiving
 
 GitLab `main` at `05a553da8ab70cec2657bb669adbc3927ba42d64` generated

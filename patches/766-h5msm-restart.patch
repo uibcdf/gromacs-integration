@@ -1,0 +1,948 @@
+diff --git a/src/gromacs/fileio/checkpoint.cpp b/src/gromacs/fileio/checkpoint.cpp
+index d39f1b0..4ec2954 100644
+--- a/src/gromacs/fileio/checkpoint.cpp
++++ b/src/gromacs/fileio/checkpoint.cpp
+@@ -58,6 +58,8 @@
+ #include "gromacs/fileio/xdrf.h"
+ #include "gromacs/gmxlib/network.h"
+ #include "gromacs/mdrunutility/mdmodulesnotifiers.h"
++
++#include "h5msm_writer.h"
+ #include "gromacs/mdtypes/awh_correlation_history.h"
+ #include "gromacs/mdtypes/awh_history.h"
+ #include "gromacs/mdtypes/checkpointdata.h"
+@@ -2267,14 +2269,47 @@ static int do_cpt_awh(XdrSerializer*          serializer,
+     return ret;
+ }
+ 
++template<typename T>
++T readH5msmCheckpointValue(const KeyValueTreeObject& object, const char* key)
++{
++    if (!object.keyExists(key) || !object[key].isType<T>())
++    {
++        GMX_THROW(InconsistentInputError("Invalid H5MSM checkpoint record."));
++    }
++    return object[key].cast<T>();
++}
++
+ static void do_cpt_mdmodules(CheckPointVersion         fileVersion,
+                              ISerializer*              serializer,
+                              const MDModulesNotifiers& mdModulesNotifiers,
+-                             FILE*                     outputFile)
++                             FILE*                     outputFile,
++                             H5msmCheckpoint*           h5msm = nullptr)
+ {
+     if (fileVersion >= CheckPointVersion::MDModules)
+     {
+         KeyValueTreeObject mdModuleCheckpointParameterTree = deserializeKeyValueTree(serializer);
++        if (h5msm && mdModuleCheckpointParameterTree.keyExists("gromacs-h5msm-v1"))
++        {
++            const auto& node = mdModuleCheckpointParameterTree["gromacs-h5msm-v1"];
++            if (!node.isObject())
++            {
++                GMX_THROW(InconsistentInputError("Invalid H5MSM checkpoint record."));
++            }
++            const auto& object = node.asObject();
++            h5msm->filename = readH5msmCheckpointValue<std::string>(object, "filename");
++            h5msm->createdAt = readH5msmCheckpointValue<std::string>(object, "created-at");
++            h5msm->tprChecksum = readH5msmCheckpointValue<std::string>(object, "tpr-checksum");
++            h5msm->templateChecksum = readH5msmCheckpointValue<std::string>(object, "template-checksum");
++            h5msm->boundaryChecksum = readH5msmCheckpointValue<std::string>(object, "boundary-checksum");
++            h5msm->rows = readH5msmCheckpointValue<int64_t>(object, "rows");
++            h5msm->lastStep = readH5msmCheckpointValue<int64_t>(object, "last-step");
++            if (h5msm->filename.empty() || h5msm->createdAt.empty() || h5msm->tprChecksum.size() != 32
++                || h5msm->rows < 0 || (h5msm->rows > 0 && h5msm->boundaryChecksum.size() != 32)
++                || (!h5msm->templateChecksum.empty() && h5msm->templateChecksum.size() != 32))
++            {
++                GMX_THROW(InconsistentInputError("Invalid H5MSM checkpoint record."));
++            }
++        }
+         if (outputFile)
+         {
+             TextWriter textWriter(outputFile);
+@@ -2383,7 +2418,8 @@ void write_checkpoint_data(const std::filesystem::path&      filename,
+                            ObservablesHistory*               observablesHistory,
+                            const MDModulesNotifiers&         mdModulesNotifiers,
+                            std::vector<gmx_file_position_t>* outputfiles,
+-                           WriteCheckpointDataHolder*        modularSimulatorCheckpointData)
++                           WriteCheckpointDataHolder*        modularSimulatorCheckpointData,
++                           const H5msmCheckpoint*            h5msm)
+ {
+     XdrSerializer serializer(filename, "w");
+     headerContents.flags_eks = 0;
+@@ -2506,6 +2542,17 @@ void write_checkpoint_data(const std::filesystem::path&      filename,
+         KeyValueTreeBuilder          builder;
+         MDModulesWriteCheckpointData mdModulesWriteCheckpoint = { builder.rootObject() };
+         mdModulesNotifiers.checkpointingNotifier_.notify(mdModulesWriteCheckpoint);
++        if (h5msm)
++        {
++            auto output = builder.rootObject().addObject("gromacs-h5msm-v1");
++            output.addValue("filename", h5msm->filename);
++            output.addValue("created-at", h5msm->createdAt);
++            output.addValue("tpr-checksum", h5msm->tprChecksum);
++            output.addValue("template-checksum", h5msm->templateChecksum);
++            output.addValue("boundary-checksum", h5msm->boundaryChecksum);
++            output.addValue("rows", h5msm->rows);
++            output.addValue("last-step", h5msm->lastStep);
++        }
+         auto tree = builder.build();
+         serializeKeyValueTree(tree, &serializer);
+     }
+@@ -2968,7 +3015,8 @@ void read_checkpoint_part_and_step(const std::filesystem::path& filename, int* s
+ static CheckpointHeaderContents read_checkpoint_data(XdrSerializer*                    serializer,
+                                                      t_state*                          state,
+                                                      std::vector<gmx_file_position_t>* outputfiles,
+-                                                     ReadCheckpointDataHolder* modularSimulatorCheckpointData)
++                                                     ReadCheckpointDataHolder*         modularSimulatorCheckpointData,
++                                                     H5msmCheckpoint*                  h5msm = nullptr)
+ {
+     CheckpointHeaderContents headerContents;
+     do_cpt_header(serializer, TRUE, nullptr, &headerContents);
+@@ -3040,7 +3088,7 @@ static CheckpointHeaderContents read_checkpoint_data(XdrSerializer*
+         cp_error();
+     }
+     MDModulesNotifiers mdModuleNotifiers;
+-    do_cpt_mdmodules(headerContents.file_version, serializer, mdModuleNotifiers, nullptr);
++    do_cpt_mdmodules(headerContents.file_version, serializer, mdModuleNotifiers, nullptr, h5msm);
+     if (headerContents.file_version >= CheckPointVersion::ModularSimulator)
+     {
+         // Store modular checkpoint data into modularSimulatorCheckpointData
+@@ -3185,13 +3233,14 @@ void list_checkpoint(const std::filesystem::path& fn, FILE* out)
+ 
+ /* This routine cannot print tons of data, since it is called before the log file is opened. */
+ CheckpointHeaderContents read_checkpoint_simulation_part_and_filenames(const std::filesystem::path& filename,
+-                                                                       std::vector<gmx_file_position_t>* outputfiles)
++                                                                       std::vector<gmx_file_position_t>* outputfiles,
++                                                                       H5msmCheckpoint*                  h5msm)
+ {
+     XdrSerializer            serializer(filename, "r");
+     t_state                  state;
+     ReadCheckpointDataHolder modularSimulatorCheckpointData;
+     CheckpointHeaderContents headerContents =
+-            read_checkpoint_data(&serializer, &state, outputfiles, &modularSimulatorCheckpointData);
++            read_checkpoint_data(&serializer, &state, outputfiles, &modularSimulatorCheckpointData, h5msm);
+     return headerContents;
+ }
+ 
+diff --git a/src/gromacs/fileio/checkpoint.h b/src/gromacs/fileio/checkpoint.h
+index 4f17743..890b1f7 100644
+--- a/src/gromacs/fileio/checkpoint.h
++++ b/src/gromacs/fileio/checkpoint.h
+@@ -65,6 +65,7 @@ namespace gmx
+ 
+ enum class CheckPointVersion : int;
+ 
++struct H5msmCheckpoint;
+ struct MDModulesNotifiers;
+ class MpiComm;
+ class KeyValueTreeObject;
+@@ -289,7 +290,8 @@ void write_checkpoint_data(const std::filesystem::path&      filename,
+                            ObservablesHistory*               observablesHistory,
+                            const MDModulesNotifiers&         mdModulesNotifiers,
+                            std::vector<gmx_file_position_t>* outputfiles,
+-                           WriteCheckpointDataHolder*        modularSimulatorCheckpointData);
++                           WriteCheckpointDataHolder*        modularSimulatorCheckpointData,
++                           const H5msmCheckpoint*            h5msm);
+ 
+ /* Loads a checkpoint from fn for run continuation.
+  * Generates a fatal error on system size mismatch.
+@@ -338,7 +340,8 @@ void read_checkpoint_part_and_step(const std::filesystem::path& filename, int* s
+  * \param[out] outputfiles      Container of output file names from the previous run. */
+ CheckpointHeaderContents
+ read_checkpoint_simulation_part_and_filenames(const std::filesystem::path&      filename,
+-                                              std::vector<gmx_file_position_t>* outputfiles);
++                                              std::vector<gmx_file_position_t>* outputfiles,
++                                              H5msmCheckpoint*                  h5msm = nullptr);
+ 
+ } // namespace gmx
+ 
+diff --git a/src/gromacs/fileio/h5msm_writer.cpp b/src/gromacs/fileio/h5msm_writer.cpp
+index 7272388..ea304de 100644
+--- a/src/gromacs/fileio/h5msm_writer.cpp
++++ b/src/gromacs/fileio/h5msm_writer.cpp
+@@ -8,14 +8,20 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
++#include <cstdio>
+ #include <ctime>
+ #include <fstream>
+ #include <limits>
+ #include <string>
++#include <vector>
++
++#include "md5.h"
+ 
+ #include "gromacs/utility/baseversion.h"
+ #include "gromacs/utility/exceptions.h"
++#include "gromacs/utility/futil.h"
+ 
+ #if GMX_USE_HDF5
+ #    include <hdf5.h>
+@@ -60,22 +66,27 @@ private:
+ 
+ std::string utcTimestamp()
+ {
+-    const std::time_t now = std::time(nullptr);
+-    std::tm           utc = {};
++    const auto now = std::chrono::system_clock::now();
++    const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
++    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds).count();
++    const std::time_t stamp = std::chrono::system_clock::to_time_t(seconds);
++    std::tm utc = {};
+ #    if GMX_NATIVE_WINDOWS
+-    if (gmtime_s(&utc, &now) != 0)
++    if (gmtime_s(&utc, &stamp) != 0)
+ #    else
+-    if (gmtime_r(&now, &utc) == nullptr)
++    if (gmtime_r(&stamp, &utc) == nullptr)
+ #    endif
+     {
+         GMX_THROW(FileIOError("H5MSM: cannot determine the creation time."));
+     }
+     char text[32] = {};
+-    if (std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
++    if (std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &utc) == 0)
+     {
+         GMX_THROW(FileIOError("H5MSM: cannot format the creation time."));
+     }
+-    return text;
++    char fraction[12] = {};
++    std::snprintf(fraction, sizeof(fraction), ".%09lldZ", static_cast<long long>(nanos));
++    return std::string(text) + fraction;
+ }
+ 
+ HdfHandle createScalarAttribute(hid_t parent, const char* name, hid_t datatype)
+@@ -113,22 +124,26 @@ public:
+            hid_t        memoryType,
+            int          rank,
+            const Shape& row,
+-           const Shape& chunk) :
++           const Shape& chunk,
++           bool         reopen = false) :
+         name_(name),
++        storageType_(storageType),
+         memoryType_(memoryType),
+         rank_(rank),
+         row_(row),
+-        dataset_(createDataset(group, name, storageType, rank, row, chunk))
++        dataset_(reopen ? openDataset(group, name)
++                        : createDataset(group, name, storageType, rank, row, chunk))
+     {
+     }
+ 
+     //! Uses an existing appendable scalar dataset in the copied inventory associations.
+     Series(hid_t group, const char* path) :
+         name_("structure_state"),
++        storageType_(H5T_STD_I64LE),
+         memoryType_(H5T_NATIVE_INT64),
+         rank_(1),
+         row_({ 1, 1, 1 }),
+-        dataset_(H5Dopen2(group, path, H5P_DEFAULT), H5Dclose, "structure-to-state map")
++        dataset_(openDataset(group, path))
+     {
+     }
+ 
+@@ -141,6 +156,34 @@ public:
+         return H5Dset_extent(id(), shape.data());
+     }
+ 
++    hsize_t extent() const
++    {
++        Shape size = {}, maximum = {};
++        const HdfHandle space(H5Dget_space(id()), H5Sclose, name_);
++        const HdfHandle type(H5Dget_type(id()), H5Tclose, name_);
++        if (H5Sget_simple_extent_ndims(space.get()) != rank_
++            || H5Sget_simple_extent_dims(space.get(), size.data(), maximum.data()) != rank_
++            || maximum[0] != H5S_UNLIMITED || H5Tequal(type.get(), storageType_) <= 0
++            || !std::equal(size.begin() + 1, size.begin() + rank_, row_.begin() + 1)
++            || !std::equal(maximum.begin() + 1, maximum.begin() + rank_, row_.begin() + 1))
++        {
++            GMX_THROW(InconsistentInputError(std::string("Invalid H5MSM restart dataset: ") + name_));
++        }
++        return size[0];
++    }
++
++    void read(hsize_t start, hsize_t rows, void* values) const
++    {
++        Shape count = row_;
++        count[0]    = rows;
++        const Shape     offset = { start, 0, 0 };
++        const HdfHandle source(H5Dget_space(id()), H5Sclose, name_);
++        const HdfHandle target(H5Screate_simple(rank_, count.data(), nullptr), H5Sclose, name_);
++        checkHdf5(H5Sselect_hyperslab(source.get(), H5S_SELECT_SET, offset.data(), nullptr, count.data(), nullptr),
++                  name_);
++        checkHdf5(H5Dread(id(), memoryType_, target.get(), source.get(), H5P_DEFAULT, values), name_);
++    }
++
+     void append(hsize_t row, const void* values) const
+     {
+         checkHdf5(resize(row + 1), name_);
+@@ -154,6 +197,11 @@ public:
+     }
+ 
+ private:
++    static HdfHandle openDataset(hid_t group, const char* name)
++    {
++        return HdfHandle(H5Dopen2(group, name, H5P_DEFAULT), H5Dclose, name);
++    }
++
+     static HdfHandle createDataset(hid_t        group,
+                                    const char*  name,
+                                    hid_t        type,
+@@ -174,6 +222,7 @@ private:
+     }
+ 
+     const char* name_;
++    hid_t       storageType_;
+     hid_t       memoryType_;
+     int         rank_;
+     Shape       row_;
+@@ -282,7 +331,7 @@ public:
+         {
+             GMX_THROW(InconsistentInputError("H5MSM template must have the full particle axis and one chemical state."));
+         }
+-        statePath_ = stateAssociationPath();
++        statePath_ = stateAssociationPath(file_.get(), true);
+     }
+ 
+     void copyStaticLayers(hid_t destination) const
+@@ -295,10 +344,9 @@ public:
+ 
+     const std::string& statePath() const { return statePath_; }
+ 
+-private:
+-    std::string stateAssociationPath() const
++    static std::string stateAssociationPath(hid_t file, bool empty)
+     {
+-        const HdfHandle links(H5Gopen2(file_.get(), "associations", H5P_DEFAULT),
++        const HdfHandle links(H5Gopen2(file, "associations", H5P_DEFAULT),
+                                H5Gclose,
+                                "template axis associations");
+         H5G_info_t members = {};
+@@ -339,7 +387,7 @@ private:
+         {
+             GMX_THROW(InconsistentInputError("H5MSM template contains incompatible axis associations."));
+         }
+-        const HdfHandle indices(H5Dopen2(file_.get(), statePath.c_str(), H5P_DEFAULT),
++        const HdfHandle indices(H5Dopen2(file, statePath.c_str(), H5P_DEFAULT),
+                                 H5Dclose,
+                                 "template structure-to-state map");
+         const HdfHandle space(H5Dget_space(indices.get()), H5Sclose, "template state map space");
+@@ -348,13 +396,14 @@ private:
+         hsize_t         capacity = 0;
+         if (H5Sget_simple_extent_ndims(space.get()) != 1
+             || H5Sget_simple_extent_dims(space.get(), &stored, &capacity) != 1
+-            || stored != 0 || capacity != H5S_UNLIMITED || H5Tequal(type.get(), H5T_STD_I64LE) <= 0)
++            || (empty && stored != 0) || capacity != H5S_UNLIMITED || H5Tequal(type.get(), H5T_STD_I64LE) <= 0)
+         {
+-            GMX_THROW(InconsistentInputError("H5MSM template requires an empty, appendable int64 state map."));
++            GMX_THROW(InconsistentInputError("H5MSM requires an appendable int64 state map with the expected extent."));
+         }
+         return statePath;
+     }
+ 
++private:
+     HdfHandle   file_;
+     std::string statePath_;
+ };
+@@ -368,6 +417,54 @@ hid_t createFile(const std::filesystem::path& path, std::size_t numAtoms)
+     return H5Fcreate(path.string().c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
+ }
+ 
++std::string digestText(md5_state_t* state)
++{
++    const auto digest = gmx_md5_finish(state);
++    const char* hex = "0123456789abcdef";
++    std::string result;
++    for (const auto byte : digest)
++    {
++        result += hex[byte >> 4];
++        result += hex[byte & 15];
++    }
++    return result;
++}
++
++//! Uses the existing GROMACS file checksum convention over the complete input.
++std::string inputChecksum(const std::filesystem::path& path)
++{
++    std::ifstream input(path, std::ios::binary);
++    if (!input)
++    {
++        GMX_THROW(FileIOError("H5MSM: cannot open a restart input for checksumming."));
++    }
++    md5_state_t state;
++    gmx_md5_init(&state);
++    std::array<md5_byte_t, 64 * 1024> buffer;
++    while (input.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || input.gcount() > 0)
++    {
++        gmx_md5_append(&state, buffer.data(), static_cast<int>(input.gcount()));
++    }
++    if (!input.eof() || input.bad())
++    {
++        GMX_THROW(FileIOError("H5MSM: cannot read a restart input."));
++    }
++    return digestText(&state);
++}
++
++hid_t openStructures(hid_t file, bool reopen)
++{
++    return reopen ? H5Gopen2(file, "structures", H5P_DEFAULT)
++                  : H5Gcreate2(file, "structures", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
++}
++
++HdfHandle openCount(hid_t structures, bool reopen)
++{
++    return reopen ? HdfHandle(H5Aopen(structures, "n_structures", H5P_DEFAULT),
++                              H5Aclose, "structure count")
++                  : createScalarAttribute(structures, "n_structures", H5T_STD_I64LE);
++}
++
+ } // namespace
+ 
+ class H5msmWriter::Impl
+@@ -376,38 +473,53 @@ public:
+     Impl(const std::filesystem::path& path,
+          std::size_t                  numAtoms,
+          const std::filesystem::path& inventoryTemplate,
+-         const std::filesystem::path& compiledInput) :
++         const std::filesystem::path& compiledInput,
++         const H5msmCheckpoint*       restart,
++         bool                         preflight = false) :
++        filename_(path.string()),
+         numAtoms_(numAtoms),
+-        template_(inventoryTemplate.empty()
++        template_(inventoryTemplate.empty() || restart
+                           ? nullptr
+                           : std::make_unique<InventoryTemplate>(inventoryTemplate, compiledInput, numAtoms)),
+-        file_(createFile(path, numAtoms), H5Fclose, "cannot create a new trajectory file"),
+-        structures_(H5Gcreate2(file_.get(), "structures", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
+-                    H5Gclose,
+-                    "cannot create the structures layer"),
+-        count_(createScalarAttribute(structures_.get(), "n_structures", H5T_STD_I64LE)),
+-        steps_(structures_.get(), "structure_id", H5T_STD_I64LE, H5T_NATIVE_INT64, 1, { 1, 1, 1 }, { 128, 1, 1 }),
+-        time_(structures_.get(), "time", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 1, { 1, 1, 1 }, { 128, 1, 1 }),
++        file_(restart ? H5Fopen(filename_.c_str(), preflight ? H5F_ACC_RDONLY : H5F_ACC_RDWR, H5P_DEFAULT)
++                      : createFile(path, numAtoms),
++              H5Fclose,
++              restart ? "cannot reopen the trajectory" : "cannot create a new trajectory file"),
++        structures_(openStructures(file_.get(), restart != nullptr), H5Gclose, "structures layer"),
++        count_(openCount(structures_.get(), restart != nullptr)),
++        steps_(structures_.get(), "structure_id", H5T_STD_I64LE, H5T_NATIVE_INT64, 1,
++               { 1, 1, 1 }, { 128, 1, 1 }, restart != nullptr),
++        time_(structures_.get(), "time", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 1,
++              { 1, 1, 1 }, { 128, 1, 1 }, restart != nullptr),
+         positions_(structures_.get(),
+                    "coordinates",
+                    H5T_IEEE_F64LE,
+                    sizeof(real) == sizeof(double) ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT,
+                    3,
+                    { 1, numAtoms, 3 },
+-                   { 1, std::min<hsize_t>(numAtoms, 256 * 1024 / (3 * sizeof(double))), 3 }),
++                   { 1, std::min<hsize_t>(numAtoms, 256 * 1024 / (3 * sizeof(double))), 3 },
++                   restart != nullptr),
+         box_(structures_.get(),
+              "box",
+              H5T_IEEE_F64LE,
+              sizeof(real) == sizeof(double) ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT,
+              3,
+              { 1, 3, 3 },
+-             { 128, 3, 3 })
++             { 128, 3, 3 },
++             restart != nullptr)
+     {
++        if (restart)
++        {
++            restore(*restart, compiledInput, inventoryTemplate, preflight);
++            return;
++        }
++        createdAt_ = utcTimestamp();
++        tprChecksum_ = inputChecksum(compiledInput);
+         writeStringAttribute(file_.get(), "type", "h5msm");
+         writeStringAttribute(file_.get(), "version", "1.0");
+         writeStringAttribute(file_.get(), "creator", "GROMACS");
+         writeStringAttribute(file_.get(), "creator_version", gmx_version());
+-        writeStringAttribute(file_.get(), "created_at", utcTimestamp().c_str());
++        writeStringAttribute(file_.get(), "created_at", createdAt_.c_str());
+         writeIntAttribute(structures_.get(), "schema_version", 1);
+         writeIntAttribute(structures_.get(), "n_atoms", numAtoms_);
+         writeStringAttribute(steps_.id(), "value_kind", "int64");
+@@ -416,6 +528,7 @@ public:
+         writeStringAttribute(box_.id(), "unit", "nm");
+         if (template_)
+         {
++            templateChecksum_ = inputChecksum(inventoryTemplate);
+             template_->copyStaticLayers(file_.get());
+             stateIndices_ = std::make_unique<Series>(file_.get(), template_->statePath().c_str());
+             template_.reset();
+@@ -430,6 +543,23 @@ public:
+         {
+             GMX_THROW(InconsistentInputError("H5MSM requires the original positions and cell."));
+         }
++        if (allowRestartRepeat_ && step == lastStep_)
++        {
++            std::vector<real> original(3 * numAtoms_);
++            std::array<real, 9> originalBox;
++            double originalTime = 0;
++            positions_.read(rows_ - 1, 1, original.data());
++            box_.read(rows_ - 1, 1, originalBox.data());
++            time_.read(rows_ - 1, 1, &originalTime);
++            if (time != originalTime || !std::equal(original.begin(), original.end(), positions)
++                || !std::equal(originalBox.begin(), originalBox.end(), box))
++            {
++                GMX_THROW(InconsistentInputError("H5MSM restart geometry differs at the retained step."));
++            }
++            allowRestartRepeat_ = false;
++            return;
++        }
++        allowRestartRepeat_ = false;
+         if (!std::isfinite(time) || (rows_ > 0 && step <= lastStep_))
+         {
+             GMX_THROW(InconsistentInputError("H5MSM requires finite times and strictly increasing steps."));
+@@ -473,7 +603,167 @@ public:
+         checkHdf5(H5Fflush(file_.get(), H5F_SCOPE_LOCAL), "cannot flush the trajectory");
+     }
+ 
++    H5msmCheckpoint checkpoint() const
++    {
++        flush();
++        const auto close = [](FILE* file) { std::fclose(file); };
++        const std::unique_ptr<FILE, decltype(close)> handle(std::fopen(filename_.c_str(), "rb"), close);
++        if (!handle || gmx_fsync(handle.get()) != 0)
++        {
++            GMX_THROW(FileIOError("H5MSM: cannot sync the committed trajectory."));
++        }
++        return { filename_, createdAt_, tprChecksum_, templateChecksum_, boundaryChecksum(rows_), rows_, lastStep_ };
++    }
++
+ private:
++    std::string boundaryChecksum(hsize_t rows) const
++    {
++        if (rows == 0)
++        {
++            return {};
++        }
++        std::vector<real> positions(3 * numAtoms_);
++        std::array<real, 9> box;
++        double time = 0;
++        int64_t step = 0;
++        positions_.read(rows - 1, 1, positions.data());
++        box_.read(rows - 1, 1, box.data());
++        time_.read(rows - 1, 1, &time);
++        steps_.read(rows - 1, 1, &step);
++        md5_state_t digest;
++        gmx_md5_init(&digest);
++        const auto add = [&digest](const void* data, std::size_t size)
++        {
++            auto bytes = static_cast<const md5_byte_t*>(data);
++            while (size > 0)
++            {
++                const auto block = std::min<std::size_t>(size, 64 * 1024);
++                gmx_md5_append(&digest, bytes, static_cast<int>(block));
++                bytes += block;
++                size -= block;
++            }
++        };
++        add(positions.data(), positions.size() * sizeof(real));
++        add(box.data(), box.size() * sizeof(real));
++        add(&time, sizeof(time));
++        add(&step, sizeof(step));
++        return digestText(&digest);
++    }
++
++    void restore(const H5msmCheckpoint&       restart,
++                 const std::filesystem::path& compiledInput,
++                 const std::filesystem::path& inventoryTemplate,
++                 bool                         preflight)
++    {
++        if (restart.createdAt.empty() || restart.filename != filename_ || restart.rows < 0
++            || readScalarText(file_.get(), "type") != "h5msm"
++            || readScalarText(file_.get(), "version") != "1.0"
++            || readScalarText(file_.get(), "creator") != "GROMACS"
++            || readScalarText(file_.get(), "created_at") != restart.createdAt
++            || restart.tprChecksum != inputChecksum(compiledInput))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM output or compiled TPR does not match the checkpoint."));
++        }
++        if (!inventoryTemplate.empty() && restart.templateChecksum != inputChecksum(inventoryTemplate))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM inventory template does not match the original output."));
++        }
++        const HdfHandle countType(H5Aget_type(count_.get()), H5Tclose, "structure count type");
++        H5G_info_t members = {};
++        checkHdf5(H5Gget_info(structures_.get(), &members), "structure dataset count");
++        if (readScalarInteger(structures_.get(), "schema_version") != 1
++            || readScalarInteger(structures_.get(), "n_atoms") != static_cast<int64_t>(numAtoms_)
++            || H5Tequal(countType.get(), H5T_STD_I64LE) <= 0 || members.nlinks != 4
++            || readScalarText(steps_.id(), "value_kind") != "int64"
++            || readScalarText(positions_.id(), "unit") != "nm"
++            || readScalarText(box_.id(), "unit") != "nm"
++            || readScalarText(time_.id(), "unit") != "ps")
++        {
++            GMX_THROW(InconsistentInputError("H5MSM restart requires the original structure schema and particle axis."));
++        }
++        const auto associated = H5Lexists(file_.get(), "associations", H5P_DEFAULT);
++        checkHdf5(associated, "cannot inspect the structure-state association");
++        if ((associated > 0) != !restart.templateChecksum.empty())
++        {
++            GMX_THROW(InconsistentInputError("H5MSM restart inventory does not match the checkpoint."));
++        }
++        if (associated > 0)
++        {
++            const HdfHandle atoms(H5Gopen2(file_.get(), "topology/atoms", H5P_DEFAULT), H5Gclose, "atoms");
++            const HdfHandle chemistry(H5Gopen2(file_.get(), "chemical_states", H5P_DEFAULT),
++                                      H5Gclose, "chemical states");
++            if (readScalarInteger(atoms.get(), "n_rows") != static_cast<int64_t>(numAtoms_)
++                || readScalarInteger(chemistry.get(), "n_atoms") != static_cast<int64_t>(numAtoms_)
++                || readScalarInteger(chemistry.get(), "n_chemical_states") != 1)
++            {
++                GMX_THROW(InconsistentInputError("Invalid H5MSM restart inventory."));
++            }
++            const auto statePath = InventoryTemplate::stateAssociationPath(file_.get(), false);
++            stateIndices_ = std::make_unique<Series>(file_.get(), statePath.c_str());
++        }
++
++        const auto rows = static_cast<hsize_t>(restart.rows);
++        std::array<const Series*, 5> series = { &steps_, &time_, &positions_, &box_, stateIndices_.get() };
++        if (readScalarInteger(structures_.get(), "n_structures") < restart.rows
++            || std::any_of(series.begin(), series.end(), [rows](auto* field)
++                           { return field && field->extent() < rows; }))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM is missing data from the committed checkpoint prefix."));
++        }
++        int64_t previous = 0;
++        std::array<int64_t, 4096> values;
++        for (hsize_t start = 0; start < rows;)
++        {
++            const auto n = std::min<hsize_t>(rows - start, values.size());
++            steps_.read(start, n, values.data());
++            for (hsize_t i = 0; i < n; ++i)
++            {
++                if ((start != 0 || i != 0) && values[i] <= previous)
++                {
++                    GMX_THROW(InconsistentInputError("H5MSM restart prefix has unordered steps."));
++                }
++                previous = values[i];
++            }
++            if (stateIndices_)
++            {
++                stateIndices_->read(start, n, values.data());
++                if (std::any_of(values.begin(), values.begin() + n, [](auto value) { return value != 0; }))
++                {
++                    GMX_THROW(InconsistentInputError("H5MSM restart prefix has an incompatible chemical state."));
++                }
++            }
++            start += n;
++        }
++        if ((rows && previous != restart.lastStep) || boundaryChecksum(rows) != restart.boundaryChecksum)
++        {
++            GMX_THROW(InconsistentInputError("H5MSM retained boundary differs from the checkpoint."));
++        }
++        if (!preflight)
++        {
++            // Every intermediate extent retains the checkpoint prefix. A retry can
++            // finish shortening an interrupted recovery to the same boundary.
++            for (const auto* field : series)
++            {
++                if (field && field->extent() != rows)
++                {
++                    checkHdf5(field->resize(rows), "cannot roll back a trajectory dataset");
++                }
++            }
++            rows_ = restart.rows;
++            lastStep_ = restart.lastStep;
++            createdAt_ = restart.createdAt;
++            tprChecksum_ = restart.tprChecksum;
++            templateChecksum_ = restart.templateChecksum;
++            allowRestartRepeat_ = rows > 0;
++            checkHdf5(H5Awrite(count_.get(), H5T_NATIVE_INT64, &rows_), "cannot restore the row count");
++            flush();
++        }
++    }
++
++    std::string                        filename_;
++    std::string                        createdAt_;
++    std::string                        tprChecksum_;
++    std::string                        templateChecksum_;
+     std::size_t                        numAtoms_;
+     std::unique_ptr<InventoryTemplate> template_;
+     HdfHandle                          file_;
+@@ -485,14 +775,16 @@ private:
+     Series                  box_;
+     std::unique_ptr<Series> stateIndices_;
+     int64_t                 rows_     = 0;
+-    int64_t     lastStep_ = 0;
++    int64_t                 lastStep_ = 0;
++    bool                    allowRestartRepeat_ = false;
+ };
+ 
+ H5msmWriter::H5msmWriter(const std::filesystem::path& path,
+                          std::size_t                  numAtoms,
+                          const std::filesystem::path& inventoryTemplate,
+-                         const std::filesystem::path& compiledInput) :
+-    impl_(std::make_unique<Impl>(path, numAtoms, inventoryTemplate, compiledInput))
++                         const std::filesystem::path& compiledInput,
++                         const H5msmCheckpoint*       restart) :
++    impl_(std::make_unique<Impl>(path, numAtoms, inventoryTemplate, compiledInput, restart))
+ {
+ }
+ 
+@@ -501,9 +793,23 @@ void H5msmWriter::append(const real* positions, std::size_t numAtoms, const real
+     impl_->append(positions, numAtoms, box, step, time);
+ }
+ 
+-void H5msmWriter::flush()
++void H5msmWriter::verifyRestart(const std::filesystem::path& path,
++                                std::size_t                  numAtoms,
++                                const std::filesystem::path& inventoryTemplate,
++                                const std::filesystem::path& compiledInput,
++                                const H5msmCheckpoint&       restart,
++                                int64_t                      checkpointStep)
++{
++    if (restart.rows > 0 && restart.lastStep > checkpointStep)
++    {
++        GMX_THROW(InconsistentInputError("H5MSM boundary is after the checkpoint step."));
++    }
++    const Impl preflight(path, numAtoms, inventoryTemplate, compiledInput, &restart, true);
++}
++
++H5msmCheckpoint H5msmWriter::checkpoint() const
+ {
+-    impl_->flush();
++    return impl_->checkpoint();
+ }
+ #else
+ class H5msmWriter::Impl
+@@ -513,13 +819,24 @@ class H5msmWriter::Impl
+ H5msmWriter::H5msmWriter(const std::filesystem::path&,
+                          std::size_t,
+                          const std::filesystem::path&,
+-                         const std::filesystem::path&)
++                         const std::filesystem::path&,
++                         const H5msmCheckpoint*)
+ {
+     GMX_THROW(InconsistentInputError("H5MSM output requires a GROMACS build with HDF5 enabled."));
+ }
+ 
+ void H5msmWriter::append(const real*, std::size_t, const real*, int64_t, double) {}
+-void H5msmWriter::flush() {}
++void H5msmWriter::verifyRestart(const std::filesystem::path&,
++                                std::size_t,
++                                const std::filesystem::path&,
++                                const std::filesystem::path&,
++                                const H5msmCheckpoint&,
++                                int64_t)
++{
++    GMX_THROW(InconsistentInputError("H5MSM output requires a GROMACS build with HDF5 enabled."));
++}
++
++H5msmCheckpoint H5msmWriter::checkpoint() const { return {}; }
+ #endif
+ 
+ H5msmWriter::~H5msmWriter() = default;
+diff --git a/src/gromacs/fileio/h5msm_writer.h b/src/gromacs/fileio/h5msm_writer.h
+index a341f83..f4ca685 100644
+--- a/src/gromacs/fileio/h5msm_writer.h
++++ b/src/gromacs/fileio/h5msm_writer.h
+@@ -7,25 +7,47 @@
+ #include <cstdint>
+ #include <filesystem>
+ #include <memory>
++#include <string>
+ 
+ #include "gromacs/utility/real.h"
+ 
+ namespace gmx
+ {
+ 
+-//! Writes a new H5MSM 1.0 Structures layer in full-system particle order.
++//! The durable trajectory boundary stored in the GROMACS checkpoint.
++struct H5msmCheckpoint
++{
++    std::string filename;
++    std::string createdAt;
++    std::string tprChecksum;
++    std::string templateChecksum;
++    std::string boundaryChecksum;
++    int64_t     rows = 0;
++    int64_t     lastStep = 0;
++};
++
++//! Writes an H5MSM 1.0 Structures layer in full-system particle order.
+ class H5msmWriter
+ {
+ public:
+     H5msmWriter(const std::filesystem::path& path,
+                 std::size_t                  numAtoms,
+                 const std::filesystem::path& inventoryTemplate = {},
+-                const std::filesystem::path& compiledInput = {});
++                const std::filesystem::path& compiledInput = {},
++                const H5msmCheckpoint*       restart = nullptr);
+     ~H5msmWriter();
+ 
+     //! Appends positions and box in nm, the simulation step and the time in ps.
+     void append(const real* positions, std::size_t numAtoms, const real* box, int64_t step, double time);
+-    void flush();
++    //! Checks the stored trajectory without changing any output.
++    static void verifyRestart(const std::filesystem::path& path,
++                              std::size_t                  numAtoms,
++                              const std::filesystem::path& inventoryTemplate,
++                              const std::filesystem::path& compiledInput,
++                              const H5msmCheckpoint&       restart,
++                              int64_t                      checkpointStep);
++    //! Flushes the file before handing its committed prefix to checkpointing.
++    H5msmCheckpoint checkpoint() const;
+ 
+ private:
+     class Impl;
+diff --git a/src/gromacs/mdlib/mdoutf.cpp b/src/gromacs/mdlib/mdoutf.cpp
+index 5b02785..cb9bab1 100644
+--- a/src/gromacs/mdlib/mdoutf.cpp
++++ b/src/gromacs/mdlib/mdoutf.cpp
+@@ -307,10 +307,18 @@ gmx_mdoutf_t init_mdoutf(FILE*                          fplog,
+                         GMX_THROW(gmx::InconsistentInputError(
+                                 "An H5MSM inventory template requires a fixed chemical state."));
+                     }
++                    gmx::H5msmCheckpoint resume;
++                    if (restartWithAppending)
++                    {
++                        std::vector<gmx_file_position_t> outputFiles;
++                        gmx::read_checkpoint_simulation_part_and_filenames(
++                                opt2fn("-cpi", nfile, fnm), &outputFiles, &resume);
++                    }
+                     of->h5msm = new gmx::H5msmWriter(filename,
+                                                       top_global.natoms,
+                                                       seed.value_or(std::filesystem::path()),
+-                                                      ftp2fn(efTPR, nfile, fnm));
++                                                      ftp2fn(efTPR, nfile, fnm),
++                                                      restartWithAppending ? &resume : nullptr);
+                     break;
+                 }
+                 default: gmx_incons("Invalid full precision file format");
+@@ -400,6 +408,7 @@ static void write_checkpoint(const char*                     fn,
+                              ObservablesHistory*             observablesHistory,
+                              const gmx::MDModulesNotifiers&  mdModulesNotifiers,
+                              gmx::WriteCheckpointDataHolder* modularSimulatorCheckpointData,
++                             const gmx::H5msmCheckpoint*      h5msm,
+                              bool                            applyMpiBarrierBeforeRename,
+                              MPI_Comm                        mpiBarrierCommunicator)
+ {
+@@ -496,7 +505,8 @@ static void write_checkpoint(const char*                     fn,
+                           observablesHistory,
+                           mdModulesNotifiers,
+                           &outputfiles,
+-                          modularSimulatorCheckpointData);
++                          modularSimulatorCheckpointData,
++                          h5msm);
+ 
+     /* we really, REALLY, want to make sure to physically write
+        all the files the checkpoint depends on, out to disk. */
+@@ -610,9 +620,10 @@ void mdoutf_write_checkpoint(gmx_mdoutf_t                    of,
+     {
+         gmx::flushH5md(of->h5mdLowPrecision);
+     }
++    gmx::H5msmCheckpoint h5msm;
+     if (of->h5msm != nullptr)
+     {
+-        of->h5msm->flush();
++        h5msm = of->h5msm->checkpoint();
+     }
+     /* Write the checkpoint file.
+      * When simulations share the state, an MPI barrier is applied before
+@@ -636,6 +647,7 @@ void mdoutf_write_checkpoint(gmx_mdoutf_t                    of,
+                      observablesHistory,
+                      *(of->mdModulesNotifiers),
+                      modularSimulatorCheckpointData,
++                     of->h5msm != nullptr ? &h5msm : nullptr,
+                      of->simulationsShareState,
+                      of->mainRanksComm);
+ }
+diff --git a/src/gromacs/mdrunutility/handlerestart.cpp b/src/gromacs/mdrunutility/handlerestart.cpp
+index bd18cba..650a7af 100644
+--- a/src/gromacs/mdrunutility/handlerestart.cpp
++++ b/src/gromacs/mdrunutility/handlerestart.cpp
+@@ -88,6 +88,7 @@
+ #include "gromacs/commandline/filenm.h"
+ #include "gromacs/fileio/checkpoint.h"
+ #include "gromacs/fileio/gmxfio.h"
++#include "gromacs/fileio/h5msm_writer.h"
+ #include "gromacs/mdrunutility/multisim.h"
+ #include "gromacs/mdtypes/mdrunoptions.h"
+ #include "gromacs/utility/basedefinitions.h"
+@@ -253,6 +254,7 @@ public:
+     std::optional<CheckpointHeaderContents> headerContents;
+     //! When restarting from a checkpoint, contains the names of expected output files
+     std::optional<std::vector<gmx_file_position_t>> outputFiles;
++    H5msmCheckpoint h5msm;
+ };
+ 
+ /*! \brief Choose the starting behaviour for this simulation
+@@ -301,8 +303,9 @@ StartingBehaviorHandler chooseStartingBehavior(const AppendingBehavior appending
+     }
+ 
+     std::vector<gmx_file_position_t> outputFiles;
+-    CheckpointHeaderContents         headerContents =
+-            read_checkpoint_simulation_part_and_filenames(checkpointFilename, &outputFiles);
++    H5msmCheckpoint h5msm;
++    CheckpointHeaderContents headerContents =
++            read_checkpoint_simulation_part_and_filenames(checkpointFilename, &outputFiles, &h5msm);
+ 
+     GMX_RELEASE_ASSERT(!outputFiles.empty(),
+                        "The checkpoint file or its reading is broken, as no output "
+@@ -392,7 +395,7 @@ StartingBehaviorHandler chooseStartingBehavior(const AppendingBehavior appending
+         else
+         {
+             // Everything is perfect - we can do an appending restart.
+-            handler = { StartingBehavior::RestartWithAppending, headerContents, outputFiles };
++            handler = { StartingBehavior::RestartWithAppending, headerContents, outputFiles, std::move(h5msm) };
+             return handler;
+         }
+ 
+@@ -403,7 +406,7 @@ StartingBehaviorHandler chooseStartingBehavior(const AppendingBehavior appending
+ 
+     GMX_RELEASE_ASSERT(appendingBehavior != AppendingBehavior::Appending,
+                        "Logic error in appending");
+-    handler = { StartingBehavior::RestartWithoutAppending, headerContents, outputFiles };
++    handler = { StartingBehavior::RestartWithoutAppending, headerContents, outputFiles, {} };
+     return handler;
+ }
+ 
+@@ -688,10 +691,24 @@ std::tuple<StartingBehavior, LogFilePtr> handleRestartInner(const bool
+                 GMX_THROW(InconsistentInputError(
+                         "H5MSM output requires a GROMACS build with HDF5 enabled."));
+             }
+-            if (handler.startingBehavior == StartingBehavior::RestartWithAppending)
++        }
++        if (handler.startingBehavior == StartingBehavior::RestartWithAppending)
++        {
++            const bool hasH5msmCheckpoint = !handler.h5msm.filename.empty();
++            if (hasH5msmCheckpoint != h5msmOutput)
+             {
+                 GMX_THROW(InconsistentInputError(
+-                        "H5MSM output requires -noappend when restarting from a checkpoint."));
++                        "Checkpoint and requested output disagree on H5MSM. Use -noappend to start a new part."));
++            }
++            if (h5msmOutput)
++            {
++                const auto seed = opt2path_optional("-h5msm-template", nfile, fnm);
++                H5msmWriter::verifyRestart(trajectory,
++                                          handler.headerContents->natoms,
++                                          seed.value_or(std::filesystem::path()),
++                                          ftp2fn(efTPR, nfile, fnm),
++                                          handler.h5msm,
++                                          handler.headerContents->step);
+             }
+         }
+ 
+@@ -707,7 +724,8 @@ std::tuple<StartingBehavior, LogFilePtr> handleRestartInner(const bool
+             add_suffix_to_output_names(fnm, nfile, suffix.c_str());
+         }
+ 
+-        if (h5msmOutput && std::filesystem::exists(ftp2fn(efTRN, nfile, fnm)))
++        if (h5msmOutput && handler.startingBehavior != StartingBehavior::RestartWithAppending
++            && std::filesystem::exists(ftp2fn(efTRN, nfile, fnm)))
+         {
+             GMX_THROW(InconsistentInputError("H5MSM output requires a new trajectory file."));
+         }
