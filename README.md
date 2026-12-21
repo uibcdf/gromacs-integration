@@ -97,6 +97,61 @@ reopens HDF5 datasets against the checkpoint step. H5MSM needs dataset-aware
 rollback to a common row before it can support same-file restart.
 [MolSysMT #766](https://git.uibcdf.org/MolI/molsysmt/issues/766).
 
+### Applying and qualifying the experimental patch
+
+Apply [the H5MSM writer patch](patches/766-h5msm-output.patch) to a clean
+checkout of `05a553da8ab70cec2657bb669adbc3927ba42d64`. Build GROMACS with
+`GMX_USE_HDF5=ON` and `GMX_DOUBLE=ON` for the qualified profile. As with
+the baseline build, keep the checkout and CMake build directory in private
+scratch, and use the installed binary by its absolute path.
+
+```bash
+git -C "$gromacs_checkout" apply --check \
+    "$integration_checkout/patches/766-h5msm-output.patch"
+git -C "$gromacs_checkout" apply \
+    "$integration_checkout/patches/766-h5msm-output.patch"
+
+# Run with MolSysMT and its Rust backend on Python 3.14.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTHONPATH="$molsysmt_checkout"
+mkdir -p "$run_dir/recorda"
+export RECORDA_JOURNAL_DIR="$run_dir/recorda"
+python -B "$integration_checkout/qualification/verify_187l_h5msm_output.py" \
+    "$patched_gromacs_prefix/bin/gmx_d" \
+    "$molsysmt_checkout/molsysmt/data/gromacs" "$run_dir/verification"
+```
+
+For an ordinary one-rank dynamics run, set `nstxout > 0` and set both
+`nstvout` and `nstfout` to zero. Use `mdrun -o trajectory.h5msm` for a
+new trajectory. The file carries positions and the cell in nm, actual
+signed 64-bit simulation steps, and time in ps. MolSysMT can read the
+Structures layer alone or combine it with a matching TPR. Use
+`-cpi run.cpt -noappend` to continue into a numbered part.
+
+The writer flushes each completed row and advances the declared row count
+after writing all four datasets. A recoverable write error attempts to roll
+back all four extents. The receiver rejects files with inconsistent extents.
+Same-file checkpoint append, topology inside this output, forces and velocities
+remain outside this experiment.
+
+### Ixtlilton qualification, 21 December 2026
+
+The separate experimental build for members of `moli-users` is in
+`/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-h5msm-766-double`.
+Its `qualification/187l/receipt.json` pins the 187L control, and
+`qualification/candidate-sha256.txt` identifies the patched shared library
+as well as the launcher and patch.
+
+The full H5MSM output preserved positions, cells, time and steps exactly
+against TRR for the five samples and 38,280 particles. MolSysMT 93532a1bf
+reopened `[4, 0, 4]` through its public APIs and recorded the composition
+with the original TPR in Recorda. Restart with `-noappend` produced parts
+with steps `[0, 10, 20]` and `[20, 30, 40]`, each exactly matching the
+uninterrupted TRR. Step 20 occurs in both parts. The run preserved the first
+part byte for byte. An append request, an existing target, a force-output
+request and a shortened cell series were rejected. The 233 targeted
+MolSysMT tests passed with pytest-receptor.
+
 ## Getting a pinned GROMACS checkout
 
 Run the following in Bash. It uses the clone in `~/repos@others/gromacs` if

@@ -1,0 +1,538 @@
+diff --git a/src/gromacs/fileio/filetypes.cpp b/src/gromacs/fileio/filetypes.cpp
+index 0c4a8a60811ea3f7f8d7e16310de7cd5b29ada9c..a0a9f5a61468eab1c0b3e7a735b4bc11d518b2a6 100644
+--- a/src/gromacs/fileio/filetypes.cpp
++++ b/src/gromacs/fileio/filetypes.cpp
+@@ -67,7 +67,7 @@ static const int trcompressed[] = { efXTC, efH5MD, efTNG };
+ static const int tros[] = { efXTC, efTRR, efGRO, efG96, efPDB, efCIF, efTNG, efH5MD };
+ #define NTROS asize(tros)
+ 
+-static const int trns[] = { efTRR, efCPT, efTNG, efH5MD };
++static const int trns[] = { efTRR, efCPT, efTNG, efH5MD, efH5MSM };
+ #define NTRNS asize(trns)
+ 
+ static const int stos[] = { efGRO, efG96, efPDB, efCIF, efBRK, efENT, efESP };
+@@ -149,7 +149,8 @@ static const t_deffile deffile[efNR] = {
+     { eftASC, ".xpm", "root", nullptr, "X PixMap compatible matrix file" },
+     { eftASC, "", "rundir", nullptr, "Run directory" },
+     { eftASC, ".csv", "bench", nullptr, "CSV data file" },
+-    { eftASC, ".inp", "topol-qmmm", nullptr, "Input file for QM program" }
++    { eftASC, ".inp", "topol-qmmm", nullptr, "Input file for QM program" },
++    { eftH5MD, ".h5msm", "traj", nullptr, "Trajectory file (H5MSM Structures)" }
+ };
+ 
+ const char* ftp2ext(int ftp)
+diff --git a/src/gromacs/fileio/h5md/CMakeLists.txt b/src/gromacs/fileio/h5md/CMakeLists.txt
+index 8b871a1cc508caf10e6795f1fdebdb739fb19e84..e03a33c0e2ccdfb09d199e2876d95a7957d4f07a 100644
+--- a/src/gromacs/fileio/h5md/CMakeLists.txt
++++ b/src/gromacs/fileio/h5md/CMakeLists.txt
+@@ -33,6 +33,7 @@
+ 
+ # Set up the module library
+ add_library(h5md OBJECT)
++target_sources(h5md PRIVATE ../h5msm_writer.cpp)
+ 
+ gmx_manage_hdf5()
+ 
+diff --git a/src/gromacs/fileio/h5msm_writer.cpp b/src/gromacs/fileio/h5msm_writer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9e11427ce0be650413c4d7ad89ec3d499bc7a80
+--- /dev/null
++++ b/src/gromacs/fileio/h5msm_writer.cpp
+@@ -0,0 +1,308 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include "gmxpre.h"
++
++#include "h5msm_writer.h"
++
++#include "config.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <ctime>
++#include <limits>
++#include <string>
++
++#include "gromacs/utility/baseversion.h"
++#include "gromacs/utility/exceptions.h"
++
++#if GMX_USE_HDF5
++#    include <hdf5.h>
++#endif
++
++namespace gmx
++{
++
++#if GMX_USE_HDF5
++namespace
++{
++
++void checkHdf5(herr_t status, const char* action)
++{
++    if (status < 0)
++    {
++        GMX_THROW(FileIOError(std::string("H5MSM: ") + action));
++    }
++}
++
++//! Owns one HDF5 identifier, including during a partially constructed writer.
++class HdfHandle
++{
++public:
++    using Close = herr_t (*)(hid_t);
++    HdfHandle(hid_t id, Close close, const char* action) : id_(id), close_(close)
++    {
++        if (id_ < 0)
++        {
++            GMX_THROW(FileIOError(std::string("H5MSM: ") + action));
++        }
++    }
++    ~HdfHandle() { close_(id_); }
++    HdfHandle(const HdfHandle&)            = delete;
++    HdfHandle& operator=(const HdfHandle&) = delete;
++    hid_t      get() const { return id_; }
++
++private:
++    hid_t id_;
++    Close close_;
++};
++
++std::string utcTimestamp()
++{
++    const std::time_t now = std::time(nullptr);
++    std::tm           utc = {};
++#    if GMX_NATIVE_WINDOWS
++    if (gmtime_s(&utc, &now) != 0)
++#    else
++    if (gmtime_r(&now, &utc) == nullptr)
++#    endif
++    {
++        GMX_THROW(FileIOError("H5MSM: cannot determine the creation time."));
++    }
++    char text[32] = {};
++    if (std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
++    {
++        GMX_THROW(FileIOError("H5MSM: cannot format the creation time."));
++    }
++    return text;
++}
++
++HdfHandle createScalarAttribute(hid_t parent, const char* name, hid_t datatype)
++{
++    const HdfHandle space(H5Screate(H5S_SCALAR), H5Sclose, "cannot create a scalar dataspace");
++    return HdfHandle(H5Acreate2(parent, name, datatype, space.get(), H5P_DEFAULT, H5P_DEFAULT),
++                     H5Aclose,
++                     name);
++}
++
++void writeStringAttribute(hid_t parent, const char* name, const char* value)
++{
++    const HdfHandle type(H5Tcopy(H5T_C_S1), H5Tclose, "cannot create a string datatype");
++    checkHdf5(H5Tset_size(type.get(), H5T_VARIABLE), "cannot set the string length");
++    checkHdf5(H5Tset_cset(type.get(), H5T_CSET_UTF8), "cannot set UTF-8 encoding");
++    const auto attribute = createScalarAttribute(parent, name, type.get());
++    checkHdf5(H5Awrite(attribute.get(), type.get(), &value), name);
++}
++
++void writeIntAttribute(hid_t parent, const char* name, int64_t value)
++{
++    const auto attribute = createScalarAttribute(parent, name, H5T_STD_I64LE);
++    checkHdf5(H5Awrite(attribute.get(), H5T_NATIVE_INT64, &value), name);
++}
++
++//! A typed dataset that changes size only along the leading structure axis.
++class Series
++{
++public:
++    using Shape = std::array<hsize_t, 3>;
++
++    Series(hid_t        group,
++           const char*  name,
++           hid_t        storageType,
++           hid_t        memoryType,
++           int          rank,
++           const Shape& row,
++           const Shape& chunk) :
++        name_(name),
++        memoryType_(memoryType),
++        rank_(rank),
++        row_(row),
++        dataset_(createDataset(group, name, storageType, rank, row, chunk))
++    {
++    }
++
++    hid_t id() const { return dataset_.get(); }
++
++    herr_t resize(hsize_t rows) const
++    {
++        Shape shape = row_;
++        shape[0]    = rows;
++        return H5Dset_extent(id(), shape.data());
++    }
++
++    void append(hsize_t row, const void* values) const
++    {
++        checkHdf5(resize(row + 1), name_);
++        const HdfHandle target(H5Dget_space(id()), H5Sclose, name_);
++        const HdfHandle source(H5Screate_simple(rank_, row_.data(), nullptr), H5Sclose, name_);
++        const Shape     offset = { row, 0, 0 };
++        checkHdf5(H5Sselect_hyperslab(target.get(), H5S_SELECT_SET, offset.data(), nullptr, row_.data(), nullptr),
++                  name_);
++        checkHdf5(H5Dwrite(id(), memoryType_, source.get(), target.get(), H5P_DEFAULT, values),
++                  name_);
++    }
++
++private:
++    static HdfHandle createDataset(hid_t        group,
++                                   const char*  name,
++                                   hid_t        type,
++                                   int          rank,
++                                   const Shape& row,
++                                   const Shape& chunk)
++    {
++        Shape initial = row;
++        Shape maximum = row;
++        initial[0]    = 0;
++        maximum[0]    = H5S_UNLIMITED;
++        const HdfHandle space(H5Screate_simple(rank, initial.data(), maximum.data()), H5Sclose, name);
++        const HdfHandle options(H5Pcreate(H5P_DATASET_CREATE), H5Pclose, name);
++        checkHdf5(H5Pset_chunk(options.get(), rank, chunk.data()), name);
++        return HdfHandle(H5Dcreate2(group, name, type, space.get(), H5P_DEFAULT, options.get(), H5P_DEFAULT),
++                         H5Dclose,
++                         name);
++    }
++
++    const char* name_;
++    hid_t       memoryType_;
++    int         rank_;
++    Shape       row_;
++    HdfHandle   dataset_;
++};
++
++hid_t createFile(const std::filesystem::path& path, std::size_t numAtoms)
++{
++    if (numAtoms == 0 || numAtoms > std::numeric_limits<int64_t>::max())
++    {
++        GMX_THROW(InconsistentInputError("H5MSM requires a nonempty particle axis."));
++    }
++    return H5Fcreate(path.string().c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT);
++}
++
++} // namespace
++
++class H5msmWriter::Impl
++{
++public:
++    Impl(const std::filesystem::path& path, std::size_t numAtoms) :
++        numAtoms_(numAtoms),
++        file_(createFile(path, numAtoms), H5Fclose, "cannot create a new trajectory file"),
++        structures_(H5Gcreate2(file_.get(), "structures", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
++                    H5Gclose,
++                    "cannot create the structures layer"),
++        count_(createScalarAttribute(structures_.get(), "n_structures", H5T_STD_I64LE)),
++        steps_(structures_.get(), "structure_id", H5T_STD_I64LE, H5T_NATIVE_INT64, 1, { 1, 1, 1 }, { 128, 1, 1 }),
++        time_(structures_.get(), "time", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 1, { 1, 1, 1 }, { 128, 1, 1 }),
++        positions_(structures_.get(),
++                   "coordinates",
++                   H5T_IEEE_F64LE,
++                   sizeof(real) == sizeof(double) ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT,
++                   3,
++                   { 1, numAtoms, 3 },
++                   { 1, std::min<hsize_t>(numAtoms, 256 * 1024 / (3 * sizeof(double))), 3 }),
++        box_(structures_.get(),
++             "box",
++             H5T_IEEE_F64LE,
++             sizeof(real) == sizeof(double) ? H5T_NATIVE_DOUBLE : H5T_NATIVE_FLOAT,
++             3,
++             { 1, 3, 3 },
++             { 128, 3, 3 })
++    {
++        writeStringAttribute(file_.get(), "type", "h5msm");
++        writeStringAttribute(file_.get(), "version", "1.0");
++        writeStringAttribute(file_.get(), "creator", "GROMACS");
++        writeStringAttribute(file_.get(), "creator_version", gmx_version());
++        writeStringAttribute(file_.get(), "created_at", utcTimestamp().c_str());
++        writeIntAttribute(structures_.get(), "schema_version", 1);
++        writeIntAttribute(structures_.get(), "n_atoms", numAtoms_);
++        writeStringAttribute(steps_.id(), "value_kind", "int64");
++        writeStringAttribute(time_.id(), "unit", "ps");
++        writeStringAttribute(positions_.id(), "unit", "nm");
++        writeStringAttribute(box_.id(), "unit", "nm");
++        checkHdf5(H5Awrite(count_.get(), H5T_NATIVE_INT64, &rows_), "cannot initialize the row count");
++        flush();
++    }
++
++    void append(const real* positions, std::size_t numAtoms, const real* box, int64_t step, double time)
++    {
++        if (numAtoms != numAtoms_ || positions == nullptr || box == nullptr)
++        {
++            GMX_THROW(InconsistentInputError("H5MSM requires the original positions and cell."));
++        }
++        if (!std::isfinite(time) || (rows_ > 0 && step <= lastStep_))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM requires finite times and strictly increasing steps."));
++        }
++        const int64_t next = rows_ + 1;
++        try
++        {
++            steps_.append(rows_, &step);
++            time_.append(rows_, &time);
++            positions_.append(rows_, positions);
++            box_.append(rows_, box);
++            checkHdf5(H5Awrite(count_.get(), H5T_NATIVE_INT64, &next), "cannot commit the row count");
++            flush();
++        }
++        catch (...)
++        {
++            // Best-effort rollback. A file with disagreeing extents is rejected by MolSysMT.
++            steps_.resize(rows_);
++            time_.resize(rows_);
++            positions_.resize(rows_);
++            box_.resize(rows_);
++            H5Awrite(count_.get(), H5T_NATIVE_INT64, &rows_);
++            H5Fflush(file_.get(), H5F_SCOPE_LOCAL);
++            throw;
++        }
++        rows_     = next;
++        lastStep_ = step;
++    }
++
++    void flush() const
++    {
++        checkHdf5(H5Fflush(file_.get(), H5F_SCOPE_LOCAL), "cannot flush the trajectory");
++    }
++
++private:
++    std::size_t numAtoms_;
++    HdfHandle   file_;
++    HdfHandle   structures_;
++    HdfHandle   count_;
++    Series      steps_;
++    Series      time_;
++    Series      positions_;
++    Series      box_;
++    int64_t     rows_     = 0;
++    int64_t     lastStep_ = 0;
++};
++
++H5msmWriter::H5msmWriter(const std::filesystem::path& path, std::size_t numAtoms) :
++    impl_(std::make_unique<Impl>(path, numAtoms))
++{
++}
++
++void H5msmWriter::append(const real* positions, std::size_t numAtoms, const real* box, int64_t step, double time)
++{
++    impl_->append(positions, numAtoms, box, step, time);
++}
++
++void H5msmWriter::flush()
++{
++    impl_->flush();
++}
++#else
++class H5msmWriter::Impl
++{
++};
++
++H5msmWriter::H5msmWriter(const std::filesystem::path&, std::size_t)
++{
++    GMX_THROW(InconsistentInputError("H5MSM output requires a GROMACS build with HDF5 enabled."));
++}
++
++void H5msmWriter::append(const real*, std::size_t, const real*, int64_t, double) {}
++void H5msmWriter::flush() {}
++#endif
++
++H5msmWriter::~H5msmWriter() = default;
++
++} // namespace gmx
+diff --git a/src/gromacs/fileio/h5msm_writer.h b/src/gromacs/fileio/h5msm_writer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6b5030c0f6888c379d41a1f5bb52bc9ea822f45
+--- /dev/null
++++ b/src/gromacs/fileio/h5msm_writer.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#ifndef GMX_FILEIO_H5MSM_WRITER_H
++#define GMX_FILEIO_H5MSM_WRITER_H
++
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <memory>
++
++#include "gromacs/utility/real.h"
++
++namespace gmx
++{
++
++//! Writes a new H5MSM 1.0 Structures layer in full-system particle order.
++class H5msmWriter
++{
++public:
++    H5msmWriter(const std::filesystem::path& path, std::size_t numAtoms);
++    ~H5msmWriter();
++
++    //! Appends positions and box in nm, the simulation step and the time in ps.
++    void append(const real* positions, std::size_t numAtoms, const real* box, int64_t step, double time);
++    void flush();
++
++private:
++    class Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
++} // namespace gmx
++
++#endif
+diff --git a/src/gromacs/fileio/include/gromacs/fileio/filetypes.h b/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
+index 3a9c90333f606b53c12cf729cb85b64f1c83d9bc..5eaacae60bd881ca73f0058d59768722d0da2e77 100644
+--- a/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
++++ b/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
+@@ -87,6 +87,7 @@ enum GromacsFileType
+     efRND,
+     efCSV,
+     efQMI,
++    efH5MSM,
+     efNR
+ };
+ 
+diff --git a/src/gromacs/mdlib/mdoutf.cpp b/src/gromacs/mdlib/mdoutf.cpp
+index 4c8c101c17474915253b852a5b5127707d536263..4ac7f89911570f33d90d04d1eba04619a72b6e3f 100644
+--- a/src/gromacs/mdlib/mdoutf.cpp
++++ b/src/gromacs/mdlib/mdoutf.cpp
+@@ -52,6 +52,7 @@
+ #include "gromacs/fileio/gmxfio.h"
+ #include "gromacs/fileio/h5md/binary_information.h"
+ #include "gromacs/fileio/h5md/h5md_wrapper.h"
++#include "gromacs/fileio/h5msm_writer.h"
+ #include "gromacs/fileio/tngio.h"
+ #include "gromacs/fileio/trrio.h"
+ #include "gromacs/fileio/xtcio.h"
+@@ -102,6 +103,7 @@ struct gmx_mdoutf
+     gmx_tng_trajectory_t    tng_low_prec;
+     gmx::H5md*              h5md;
+     gmx::H5md*              h5mdLowPrecision;
++    gmx::H5msmWriter*       h5msm;
+     int                     x_compression_precision; /* used by XTC and h5mdLowPrecision output */
+     ener_file_t             fp_ene;
+     const char*             fn_cpt;
+@@ -144,6 +146,21 @@ gmx_mdoutf_t init_mdoutf(FILE*                          fplog,
+     int          i;
+     bool restartWithAppending = (startingBehavior == gmx::StartingBehavior::RestartWithAppending);
+ 
++    if (fn2ftp(ftp2fn(efTRN, nfile, fnm)) == efH5MSM)
++    {
++        if (!EI_DYNAMICS(ir->eI) || ir->outputControl.nstxout <= 0
++            || ir->outputControl.nstvout != 0 || ir->outputControl.nstfout != 0)
++        {
++            GMX_THROW(gmx::InconsistentInputError(
++                    "H5MSM requires dynamics with nstxout > 0 and nstvout = nstfout = 0."));
++        }
++        if (ms != nullptr || cr->commMyGroup.size() != 1 || mdrunOptions.rerun)
++        {
++            GMX_THROW(gmx::InconsistentInputError(
++                    "H5MSM requires one simulation rank and a regular dynamics run."));
++        }
++    }
++
+     snew(of, 1);
+ 
+     of->fp_trn           = nullptr;
+@@ -153,6 +170,7 @@ gmx_mdoutf_t init_mdoutf(FILE*                          fplog,
+     of->tng_low_prec     = nullptr;
+     of->h5md             = nullptr;
+     of->h5mdLowPrecision = nullptr;
++    of->h5msm            = nullptr;
+     of->fp_dhdl          = nullptr;
+ 
+     of->eIntegrator             = ir->eI;
+@@ -281,6 +299,9 @@ gmx_mdoutf_t init_mdoutf(FILE*                          fplog,
+                         gmx::setupFromExistingFileForAppending(of->h5md, ir->init_step, top_global.natoms);
+                     }
+                     break;
++                case efH5MSM:
++                    of->h5msm = new gmx::H5msmWriter(filename, top_global.natoms);
++                    break;
+                 default: gmx_incons("Invalid full precision file format");
+             }
+         }
+@@ -578,6 +599,10 @@ void mdoutf_write_checkpoint(gmx_mdoutf_t                    of,
+     {
+         gmx::flushH5md(of->h5mdLowPrecision);
+     }
++    if (of->h5msm != nullptr)
++    {
++        of->h5msm->flush();
++    }
+     /* Write the checkpoint file.
+      * When simulations share the state, an MPI barrier is applied before
+      * renaming old and new checkpoint files to minimize the risk of
+@@ -743,6 +768,10 @@ void mdoutf_write_to_trajectory_files(FILE*                          fplog,
+             {
+                 gmx::writeNextFrame(of->h5md, x, v, f, state_local->box, step, t, std::nullopt);
+             }
++            else if (of->h5msm && !x.empty())
++            {
++                of->h5msm->append(as_rvec_array(x.data())[0], x.size(), state_local->box[0], step, t);
++            }
+         }
+         if (mdof_flags & MDOF_X_COMPRESSED)
+         {
+@@ -892,6 +921,7 @@ void done_mdoutf(gmx_mdoutf_t of)
+     gmx_tng_close(&of->tng_low_prec);
+     gmx::destroyH5md(of->h5md);
+     gmx::destroyH5md(of->h5mdLowPrecision);
++    delete of->h5msm;
+ 
+     sfree(of);
+ }
+diff --git a/src/gromacs/mdrunutility/handlerestart.cpp b/src/gromacs/mdrunutility/handlerestart.cpp
+index 9f63d0b78376114fd1e64de94b7a6d59d6a2225c..7c46342a829cc906b8c7290e63828047a979958f 100644
+--- a/src/gromacs/mdrunutility/handlerestart.cpp
++++ b/src/gromacs/mdrunutility/handlerestart.cpp
+@@ -66,6 +66,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "gromacs/commandline/filenm.h"
+ #include "gromacs/fileio/filetypes.h"
+ #include "gromacs/utility/arrayref.h"
+ #include "gromacs/utility/futil.h"
+@@ -674,6 +675,22 @@ std::tuple<StartingBehavior, LogFilePtr> handleRestartInner(const bool
+     {
+         handler = chooseStartingBehavior(appendingBehavior, nfile, fnm);
+ 
++        const char* trajectory = ftp2fn_null(efTRN, nfile, fnm);
++        const bool h5msmOutput = trajectory != nullptr && fn2ftp(trajectory) == efH5MSM;
++        if (h5msmOutput)
++        {
++            if (!GMX_USE_HDF5)
++            {
++                GMX_THROW(InconsistentInputError(
++                        "H5MSM output requires a GROMACS build with HDF5 enabled."));
++            }
++            if (handler.startingBehavior == StartingBehavior::RestartWithAppending)
++            {
++                GMX_THROW(InconsistentInputError(
++                        "H5MSM output requires -noappend when restarting from a checkpoint."));
++            }
++        }
++
+         handler.ensureMultiSimBehaviorsMatch(ms);
+ 
+         // When not appending, prepare a suffix for the part number
+@@ -686,6 +703,11 @@ std::tuple<StartingBehavior, LogFilePtr> handleRestartInner(const bool
+             add_suffix_to_output_names(fnm, nfile, suffix.c_str());
+         }
+ 
++        if (h5msmOutput && std::filesystem::exists(ftp2fn(efTRN, nfile, fnm)))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM output requires a new trajectory file."));
++        }
++
+         // Open the log file, now that it has the right name
+         logFileGuard = openLogFile(ftp2fn(efLOG, nfile, fnm),
+                                    handler.startingBehavior == StartingBehavior::RestartWithAppending);
