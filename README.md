@@ -199,6 +199,83 @@ rows. The first part kept its original bytes. The different-TPR, same-file
 append and wrong-output-format controls were rejected. All 288 targeted
 MolSysMT tests passed with pytest-receptor.
 
+### Three routes to the same self-contained H5MSM
+
+The qualified inventory build supplies the coordinate-only TPR and the exact
+GROMACS executable for this comparison. Run the benchmark in private scratch
+from the checked-out MolSysMT environment. Set `molsysmt_checkout`,
+`integration_checkout` and `molsysviewer_checkout` to the source directories.
+
+```bash
+prefix=/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-h5msm-766-inventory-double
+run_dir=$(mktemp -d "/fast_data_2/scratch/$(id -un)/187l-complete-io.XXXXXXXX")
+mkdir "$run_dir/journal" "$run_dir/tmp"
+export PYTHONPATH="$molsysmt_checkout:$integration_checkout/qualification"
+export RECORDA_JOURNAL_DIR="$run_dir/journal" TMPDIR="$run_dir/tmp"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -B "$integration_checkout/benchmarks/compare_187l_complete_h5msm.py" \
+    benchmark "$prefix/bin/gmx_d" "$prefix/qualification/187l/187l.tpr" \
+    "$integration_checkout/qualification/prepare_h5msm_template.py" \
+    "$run_dir/results"
+```
+
+The benchmark rotates the order of TRR, H5MD and direct H5MSM across three
+single-threaded runs per format. Each run has 200 steps and 21 saved samples.
+The two transfer routes use an uncompressed geometry series and blocks of
+four. The direct writer flushes each row. GROMACS's trajectory timing includes
+common XTC output. End-to-end time includes the simulation, the final file
+sync and any Python transfer process. It reports one-time template preparation
+separately and also shows the total with a pre-existing template.
+Public H5MSM readback is measured separately.
+
+| Route | End-to-end median (s) | Median with an existing template (s) | Final H5MSM (bytes) |
+| --- | ---: | ---: | ---: |
+| TRR and transfer | 52.45 | 52.45 | 29,661,036 |
+| H5MD and transfer | 53.64 | 53.64 | 29,661,036 |
+| Direct H5MSM | 53.46 | 51.50 | 29,639,894 |
+
+The three routes preserved exactly the stable inventory, bonds, chemical
+state, steps, times, cells and coordinates of the 21 samples. Within each
+round, the common XTC and potential-energy output were byte-identical.
+All three paths used the coordinate-only profile. Template preparation
+took a median of 2.06 s. First-use timings overlapped across the three
+routes. The direct route produced a self-contained H5MSM without a
+separate transfer.
+
+The supplementary join control used the two previously qualified
+`-noappend` parts. At their shared step 20 the positions, cell, time
+and state association agreed exactly. Public `msm.append_structures`
+with `attribute_policy="strict"` retained that step once. The new
+H5MSM recovered steps 0, 10, 20, 30 and 40, matching the uninterrupted
+file. The input parts kept their original bytes.
+
+The shared dataset is
+`/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-complete-io-20261221`.
+It contains per-run metrics, logs, one set of source trajectories, exact
+script revisions, package provenance and the Recorda journals.
+
+The independent MolSysViewer check opens the five-structure output of the
+inventory qualification through public `msm.view`. It compares the full
+Python inventory, bonds and chemical-state map, exports a standalone HTML page
+and verifies frame navigation and sampled atom positions in headless Chromium.
+
+```bash
+python -B "$integration_checkout/qualification/receive_187l_molsysviewer.py" \
+    "$prefix/qualification/187l/complete.h5msm" "$run_dir/viewer"
+node "$integration_checkout/qualification/receive_187l_chromium.mjs" \
+    "$run_dir/viewer" "$molsysviewer_checkout" /usr/bin/google-chrome
+```
+
+Install Playwright in the MolSysViewer JavaScript checkout as for its existing
+browser tests. The archived browser receipt identifies the source revisions,
+the JavaScript runtime and the exact H5MSM input. With MolSysMT
+`a04424bae` and MolSysViewer `5d9eab2d8`, Chromium 159 kept all 38,280
+atoms through the five navigation requests `[0, 4, 0, 2, 0]`. The
+maximum coordinate error on 16 witness atoms was 3.80 × 10⁻⁶ Å, with
+zero page errors. The receiving checks in Python compared all 26,419
+bonds and all five coordinate sets. All 17 targeted pytest-receptor
+tests passed, with one deprecation warning from a legacy H5MSM control.
+
 ## Getting a pinned GROMACS checkout
 
 Run the following in Bash. It uses the clone in `~/repos@others/gromacs` if
