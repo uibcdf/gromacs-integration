@@ -276,6 +276,34 @@ zero page errors. The receiving checks in Python compared all 26,419
 bonds and all five coordinate sets. All 17 targeted pytest-receptor
 tests passed, with one deprecation warning from a legacy H5MSM control.
 
+## Native TPX 140 receiving
+
+GitLab `main` at `05a553da8ab70cec2657bb669adbc3927ba42d64` generated
+a release-tagged TPX 140, generation 29, with 8-byte reals. The probe
+calls GROMACS `grompp` on the bundled topology and checks its `dump`
+and `editconf` against MolSysMT's native reader.
+
+```bash
+prefix=/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-hdf5-double
+export PYTHONPATH="$molsysmt_checkout"
+mkdir -p "$run_dir/recorda"
+export RECORDA_JOURNAL_DIR="$run_dir/recorda"
+python -B "$integration_checkout/qualification/verify_gitlab_main_tpr.py" \
+    "$prefix/bin/gmx_d" "$molsysmt_checkout/molsysmt/data/gromacs" "$run_dir/tpx140"
+```
+
+All 38,280 particle labels, 11,883 molecule occurrences and 26,419
+chemical edges agreed with the independent references. The box and
+coordinates agreed at GROMACS dump precision and the velocities were
+identical. The portable parameter table and particle map matched their
+fingerprints from the bundled release TPR. The full run settings remain
+in the TPR.
+
+The fixture, producer identities, commands, diagnostic log, Recorda
+journal and pytest-receptor report are in
+`/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-tpx140-native-20261221`.
+The receipt and its manifest are verified by `SHA256SUMS`.
+
 ## Getting a pinned GROMACS checkout
 
 Run the following in Bash. It uses the clone in `~/repos@others/gromacs` if
