@@ -152,6 +152,53 @@ part byte for byte. An append request, an existing target, a force-output
 request and a shortened cell series were rejected. The 233 targeted
 MolSysMT tests passed with pytest-receptor.
 
+### Self-contained trajectories with a compiled inventory
+
+Apply [the coordinate writer patch](patches/766-h5msm-output.patch) first
+and then [the inventory patch](patches/766-h5msm-inventory.patch) to the
+same upstream revision. This profile uses the H5MSM implementation of
+MolSysMT to serialize the stable inventory and the single chemical state
+from a supported TPR. The GROMACS process copies those layers once and
+writes a row for each observed structure, including its chemical-state
+index. It checks the complete TPR bytes against the template in bounded
+blocks before creating the H5MSM. The result is a standard H5MSM 1.0 file
+with Topology, ChemicalStates, Structures and their associations.
+
+Use a coordinate-only TPR from a version supported by the MolSysMT
+reader. The qualification used GROMACS 2026.3 for `grompp` and the
+patched 2028.0-dev build for `mdrun`. The template command records the TPR
+conversion through Recorda. Run the commands in your own working directory.
+
+```bash
+python -B "$integration_checkout/qualification/prepare_h5msm_template.py" \
+    run.tpr run.h5msm-template
+
+"$patched_gromacs_prefix/bin/gmx_d" mdrun \
+    -s run.tpr -o run.h5msm -h5msm-template run.h5msm-template \
+    -ntmpi 1 -ntomp 1
+```
+
+Open the final file by itself with `msm.convert("run.h5msm",
+to_form="molsysmt.MolSys")`. Each part produced on a `-noappend` restart
+carries its own inventory and state associations. Use the same template
+for that restart. The supported profile has fixed chemistry. The compiled
+force field and simulation settings remain in the TPR. Supplying just
+`-o run.h5msm` uses the coordinate-only profile.
+
+The qualified inventory build is available to `moli-users` under
+`/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-h5msm-766-inventory-double`.
+Its `qualification/187l/` includes the exact TPR, bound template, reference
+TRR, self-contained output and restart parts. Inspect `receipt.json` there
+and the input and output journals under `qualification/recorda/`.
+
+In 187L, MolSysMT recovered 38,280 atoms, all 26,419 bonds from the compiled
+inventory, and state index 0 on each of five frames by opening the H5MSM
+alone. Coordinates, box, time and step matched TRR exactly. Each restart
+part retained the topology and chemical state and matched its reference
+rows. The first part kept its original bytes. The different-TPR, same-file
+append and wrong-output-format controls were rejected. All 288 targeted
+MolSysMT tests passed with pytest-receptor.
+
 ## Getting a pinned GROMACS checkout
 
 Run the following in Bash. It uses the clone in `~/repos@others/gromacs` if

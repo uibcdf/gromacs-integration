@@ -1,0 +1,405 @@
+diff --git a/src/gromacs/fileio/filetypes.cpp b/src/gromacs/fileio/filetypes.cpp
+index a0a9f5a61468eab1c0b3e7a735b4bc11d518b2a6..03af3084a5607237da2c619376e75e0e09204b1b 100644
+--- a/src/gromacs/fileio/filetypes.cpp
++++ b/src/gromacs/fileio/filetypes.cpp
+@@ -150,7 +150,8 @@ static const t_deffile deffile[efNR] = {
+     { eftASC, "", "rundir", nullptr, "Run directory" },
+     { eftASC, ".csv", "bench", nullptr, "CSV data file" },
+     { eftASC, ".inp", "topol-qmmm", nullptr, "Input file for QM program" },
+-    { eftH5MD, ".h5msm", "traj", nullptr, "Trajectory file (H5MSM Structures)" }
++    { eftH5MD, ".h5msm", "traj", nullptr, "Trajectory file (H5MSM)" },
++    { eftH5MD, ".h5msm-template", "topol", nullptr, "H5MSM inventory template" }
+ };
+ 
+ const char* ftp2ext(int ftp)
+diff --git a/src/gromacs/fileio/h5msm_writer.cpp b/src/gromacs/fileio/h5msm_writer.cpp
+index e9e11427ce0be650413c4d7ad89ec3d499bc7a80..727238852492b6cb55394c9acd24f1487554b882 100644
+--- a/src/gromacs/fileio/h5msm_writer.cpp
++++ b/src/gromacs/fileio/h5msm_writer.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cmath>
+ #include <ctime>
++#include <fstream>
+ #include <limits>
+ #include <string>
+ 
+@@ -121,6 +122,16 @@ public:
+     {
+     }
+ 
++    //! Uses an existing appendable scalar dataset in the copied inventory associations.
++    Series(hid_t group, const char* path) :
++        name_("structure_state"),
++        memoryType_(H5T_NATIVE_INT64),
++        rank_(1),
++        row_({ 1, 1, 1 }),
++        dataset_(H5Dopen2(group, path, H5P_DEFAULT), H5Dclose, "structure-to-state map")
++    {
++    }
++
+     hid_t id() const { return dataset_.get(); }
+ 
+     herr_t resize(hsize_t rows) const
+@@ -169,6 +180,185 @@ private:
+     HdfHandle   dataset_;
+ };
+ 
++int64_t readScalarInteger(hid_t group, const char* name)
++{
++    const HdfHandle attr(H5Aopen(group, name, H5P_DEFAULT), H5Aclose, name);
++    const HdfHandle type(H5Aget_type(attr.get()), H5Tclose, name);
++    const HdfHandle space(H5Aget_space(attr.get()), H5Sclose, name);
++    if (H5Sget_simple_extent_type(space.get()) != H5S_SCALAR
++        || H5Tget_class(type.get()) != H5T_INTEGER || H5Tget_sign(type.get()) != H5T_SGN_2
++        || H5Tget_size(type.get()) > sizeof(int64_t))
++    {
++        GMX_THROW(InconsistentInputError(std::string("Invalid integer in H5MSM template: ") + name));
++    }
++    int64_t value = 0;
++    checkHdf5(H5Aread(attr.get(), H5T_NATIVE_INT64, &value), name);
++    return value;
++}
++
++std::string readScalarText(hid_t group, const char* name)
++{
++    const HdfHandle attr(H5Aopen(group, name, H5P_DEFAULT), H5Aclose, name);
++    const HdfHandle type(H5Aget_type(attr.get()), H5Tclose, name);
++    const HdfHandle space(H5Aget_space(attr.get()), H5Sclose, name);
++    if (H5Sget_simple_extent_type(space.get()) != H5S_SCALAR || H5Tis_variable_str(type.get()) <= 0)
++    {
++        GMX_THROW(InconsistentInputError(std::string("Invalid text in H5MSM template: ") + name));
++    }
++    char* value = nullptr;
++    checkHdf5(H5Aread(attr.get(), type.get(), &value), name);
++    const std::unique_ptr<char, decltype(&H5free_memory)> allocation(value, H5free_memory);
++    return value != nullptr ? std::string(value) : std::string();
++}
++
++void verifyCompiledInput(hid_t file, const std::filesystem::path& tpr)
++{
++    const HdfHandle dataset(H5Dopen2(file, "compiled_tpr", H5P_DEFAULT), H5Dclose, "compiled_tpr");
++    const HdfHandle space(H5Dget_space(dataset.get()), H5Sclose, "compiled_tpr space");
++    const HdfHandle type(H5Dget_type(dataset.get()), H5Tclose, "compiled_tpr type");
++    hsize_t         size = 0;
++    if (H5Sget_simple_extent_ndims(space.get()) != 1
++        || H5Sget_simple_extent_dims(space.get(), &size, nullptr) != 1 || size == 0
++        || H5Tequal(type.get(), H5T_STD_U8LE) <= 0)
++    {
++        GMX_THROW(InconsistentInputError("Invalid byte binding in H5MSM template."));
++    }
++
++    std::ifstream input(tpr, std::ios::binary);
++    if (!input)
++    {
++        GMX_THROW(FileIOError("H5MSM: cannot open the compiled run input for template validation."));
++    }
++    constexpr std::size_t             blockSize = 64 * 1024;
++    std::array<char, blockSize>       inputBytes;
++    std::array<char, blockSize>       templateBytes;
++    for (hsize_t offset = 0; offset < size;)
++    {
++        const hsize_t count = std::min<hsize_t>(size - offset, blockSize);
++        const HdfHandle memory(H5Screate_simple(1, &count, nullptr), H5Sclose, "TPR comparison space");
++        checkHdf5(H5Sselect_hyperslab(space.get(), H5S_SELECT_SET, &offset, nullptr, &count, nullptr),
++                  "cannot select template TPR bytes");
++        checkHdf5(H5Dread(dataset.get(), H5T_NATIVE_UCHAR, memory.get(), space.get(), H5P_DEFAULT,
++                          templateBytes.data()),
++                  "cannot read template TPR bytes");
++        input.read(inputBytes.data(), static_cast<std::streamsize>(count));
++        if (!input || !std::equal(inputBytes.begin(), inputBytes.begin() + count, templateBytes.begin()))
++        {
++            GMX_THROW(InconsistentInputError("H5MSM template does not match the compiled TPR byte for byte."));
++        }
++        offset += count;
++    }
++    if (input.peek() != std::char_traits<char>::eof() || input.bad())
++    {
++        GMX_THROW(InconsistentInputError("H5MSM template does not match the compiled TPR byte for byte."));
++    }
++}
++
++//! A MolSysMT-produced single-state inventory bound to the exact run input.
++class InventoryTemplate
++{
++public:
++    InventoryTemplate(const std::filesystem::path& path,
++                      const std::filesystem::path& tpr,
++                      std::size_t                  numAtoms) :
++        file_(H5Fopen(path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT),
++              H5Fclose,
++              "cannot open the inventory template")
++    {
++        if (readScalarText(file_.get(), "type") != "molsysmt.gromacs_h5msm_template"
++            || readScalarText(file_.get(), "version") != "1")
++        {
++            GMX_THROW(InconsistentInputError("Unsupported H5MSM inventory template format."));
++        }
++        verifyCompiledInput(file_.get(), tpr);
++        const HdfHandle atoms(H5Gopen2(file_.get(), "topology/atoms", H5P_DEFAULT), H5Gclose, "template atoms");
++        const HdfHandle chemistry(H5Gopen2(file_.get(), "chemical_states", H5P_DEFAULT),
++                                  H5Gclose,
++                                  "template chemical states");
++        const auto axisSize = static_cast<int64_t>(numAtoms);
++        if (readScalarInteger(atoms.get(), "n_rows") != axisSize
++            || readScalarInteger(chemistry.get(), "n_atoms") != axisSize
++            || readScalarInteger(chemistry.get(), "n_chemical_states") != 1)
++        {
++            GMX_THROW(InconsistentInputError("H5MSM template must have the full particle axis and one chemical state."));
++        }
++        statePath_ = stateAssociationPath();
++    }
++
++    void copyStaticLayers(hid_t destination) const
++    {
++        for (const char* name : { "topology", "chemical_states", "associations" })
++        {
++            checkHdf5(H5Ocopy(file_.get(), name, destination, name, H5P_DEFAULT, H5P_DEFAULT), name);
++        }
++    }
++
++    const std::string& statePath() const { return statePath_; }
++
++private:
++    std::string stateAssociationPath() const
++    {
++        const HdfHandle links(H5Gopen2(file_.get(), "associations", H5P_DEFAULT),
++                               H5Gclose,
++                               "template axis associations");
++        H5G_info_t members = {};
++        checkHdf5(H5Gget_info(links.get(), &members), "template association count");
++        if (readScalarInteger(links.get(), "schema_version") != 1
++            || readScalarInteger(links.get(), "n_links") != 3 || members.nlinks != 3)
++        {
++            GMX_THROW(InconsistentInputError("H5MSM template requires the two atom links and one state link."));
++        }
++        bool        chemistryLinked = false;
++        bool        structuresLinked = false;
++        std::string statePath;
++        for (int index = 0; index < 3; ++index)
++        {
++            const std::string name = std::to_string(index);
++            const HdfHandle entry(H5Gopen2(links.get(), name.c_str(), H5P_DEFAULT),
++                                  H5Gclose,
++                                  "template axis association");
++            const auto axis    = readScalarText(entry.get(), "axis");
++            const auto source  = readScalarText(entry.get(), "source");
++            const auto target  = readScalarText(entry.get(), "target");
++            const auto mapping = readScalarText(entry.get(), "mapping");
++            if (axis == "atom" && source == "chemical_states" && target == "topology" && mapping == "identity")
++            {
++                chemistryLinked = true;
++            }
++            else if (axis == "atom" && source == "structures" && target == "topology" && mapping == "identity")
++            {
++                structuresLinked = true;
++            }
++            else if (axis == "structure_state" && source == "structures" && target == "chemical_states"
++                     && mapping == "explicit")
++            {
++                statePath = "associations/" + name + "/indices";
++            }
++        }
++        if (!chemistryLinked || !structuresLinked || statePath.empty())
++        {
++            GMX_THROW(InconsistentInputError("H5MSM template contains incompatible axis associations."));
++        }
++        const HdfHandle indices(H5Dopen2(file_.get(), statePath.c_str(), H5P_DEFAULT),
++                                H5Dclose,
++                                "template structure-to-state map");
++        const HdfHandle space(H5Dget_space(indices.get()), H5Sclose, "template state map space");
++        const HdfHandle type(H5Dget_type(indices.get()), H5Tclose, "template state map type");
++        hsize_t         stored = 0;
++        hsize_t         capacity = 0;
++        if (H5Sget_simple_extent_ndims(space.get()) != 1
++            || H5Sget_simple_extent_dims(space.get(), &stored, &capacity) != 1
++            || stored != 0 || capacity != H5S_UNLIMITED || H5Tequal(type.get(), H5T_STD_I64LE) <= 0)
++        {
++            GMX_THROW(InconsistentInputError("H5MSM template requires an empty, appendable int64 state map."));
++        }
++        return statePath;
++    }
++
++    HdfHandle   file_;
++    std::string statePath_;
++};
++
+ hid_t createFile(const std::filesystem::path& path, std::size_t numAtoms)
+ {
+     if (numAtoms == 0 || numAtoms > std::numeric_limits<int64_t>::max())
+@@ -183,8 +373,14 @@ hid_t createFile(const std::filesystem::path& path, std::size_t numAtoms)
+ class H5msmWriter::Impl
+ {
+ public:
+-    Impl(const std::filesystem::path& path, std::size_t numAtoms) :
++    Impl(const std::filesystem::path& path,
++         std::size_t                  numAtoms,
++         const std::filesystem::path& inventoryTemplate,
++         const std::filesystem::path& compiledInput) :
+         numAtoms_(numAtoms),
++        template_(inventoryTemplate.empty()
++                          ? nullptr
++                          : std::make_unique<InventoryTemplate>(inventoryTemplate, compiledInput, numAtoms)),
+         file_(createFile(path, numAtoms), H5Fclose, "cannot create a new trajectory file"),
+         structures_(H5Gcreate2(file_.get(), "structures", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT),
+                     H5Gclose,
+@@ -218,6 +414,12 @@ public:
+         writeStringAttribute(time_.id(), "unit", "ps");
+         writeStringAttribute(positions_.id(), "unit", "nm");
+         writeStringAttribute(box_.id(), "unit", "nm");
++        if (template_)
++        {
++            template_->copyStaticLayers(file_.get());
++            stateIndices_ = std::make_unique<Series>(file_.get(), template_->statePath().c_str());
++            template_.reset();
++        }
+         checkHdf5(H5Awrite(count_.get(), H5T_NATIVE_INT64, &rows_), "cannot initialize the row count");
+         flush();
+     }
+@@ -239,6 +441,11 @@ public:
+             time_.append(rows_, &time);
+             positions_.append(rows_, positions);
+             box_.append(rows_, box);
++            if (stateIndices_)
++            {
++                const int64_t state = 0;
++                stateIndices_->append(rows_, &state);
++            }
+             checkHdf5(H5Awrite(count_.get(), H5T_NATIVE_INT64, &next), "cannot commit the row count");
+             flush();
+         }
+@@ -249,6 +456,10 @@ public:
+             time_.resize(rows_);
+             positions_.resize(rows_);
+             box_.resize(rows_);
++            if (stateIndices_)
++            {
++                stateIndices_->resize(rows_);
++            }
+             H5Awrite(count_.get(), H5T_NATIVE_INT64, &rows_);
+             H5Fflush(file_.get(), H5F_SCOPE_LOCAL);
+             throw;
+@@ -263,20 +474,25 @@ public:
+     }
+ 
+ private:
+-    std::size_t numAtoms_;
+-    HdfHandle   file_;
++    std::size_t                        numAtoms_;
++    std::unique_ptr<InventoryTemplate> template_;
++    HdfHandle                          file_;
+     HdfHandle   structures_;
+     HdfHandle   count_;
+     Series      steps_;
+     Series      time_;
+     Series      positions_;
+-    Series      box_;
+-    int64_t     rows_     = 0;
++    Series                  box_;
++    std::unique_ptr<Series> stateIndices_;
++    int64_t                 rows_     = 0;
+     int64_t     lastStep_ = 0;
+ };
+ 
+-H5msmWriter::H5msmWriter(const std::filesystem::path& path, std::size_t numAtoms) :
+-    impl_(std::make_unique<Impl>(path, numAtoms))
++H5msmWriter::H5msmWriter(const std::filesystem::path& path,
++                         std::size_t                  numAtoms,
++                         const std::filesystem::path& inventoryTemplate,
++                         const std::filesystem::path& compiledInput) :
++    impl_(std::make_unique<Impl>(path, numAtoms, inventoryTemplate, compiledInput))
+ {
+ }
+ 
+@@ -294,7 +510,10 @@ class H5msmWriter::Impl
+ {
+ };
+ 
+-H5msmWriter::H5msmWriter(const std::filesystem::path&, std::size_t)
++H5msmWriter::H5msmWriter(const std::filesystem::path&,
++                         std::size_t,
++                         const std::filesystem::path&,
++                         const std::filesystem::path&)
+ {
+     GMX_THROW(InconsistentInputError("H5MSM output requires a GROMACS build with HDF5 enabled."));
+ }
+diff --git a/src/gromacs/fileio/h5msm_writer.h b/src/gromacs/fileio/h5msm_writer.h
+index d6b5030c0f6888c379d41a1f5bb52bc9ea822f45..a341f83a2a21092a912ec2645e11e00079268bcb 100644
+--- a/src/gromacs/fileio/h5msm_writer.h
++++ b/src/gromacs/fileio/h5msm_writer.h
+@@ -17,7 +17,10 @@ namespace gmx
+ class H5msmWriter
+ {
+ public:
+-    H5msmWriter(const std::filesystem::path& path, std::size_t numAtoms);
++    H5msmWriter(const std::filesystem::path& path,
++                std::size_t                  numAtoms,
++                const std::filesystem::path& inventoryTemplate = {},
++                const std::filesystem::path& compiledInput = {});
+     ~H5msmWriter();
+ 
+     //! Appends positions and box in nm, the simulation step and the time in ps.
+diff --git a/src/gromacs/fileio/include/gromacs/fileio/filetypes.h b/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
+index 5eaacae60bd881ca73f0058d59768722d0da2e77..c6dd0de8bc1fc665ca29d04eecfbcb45bffdeb8d 100644
+--- a/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
++++ b/src/gromacs/fileio/include/gromacs/fileio/filetypes.h
+@@ -88,6 +88,7 @@ enum GromacsFileType
+     efCSV,
+     efQMI,
+     efH5MSM,
++    efH5MSMTemplate,
+     efNR
+ };
+ 
+diff --git a/src/gromacs/mdlib/mdoutf.cpp b/src/gromacs/mdlib/mdoutf.cpp
+index 4ac7f89911570f33d90d04d1eba04619a72b6e3f..5b02785c15b6c4436566d7a8dcccb9ed5ac9ee5c 100644
+--- a/src/gromacs/mdlib/mdoutf.cpp
++++ b/src/gromacs/mdlib/mdoutf.cpp
+@@ -300,8 +300,19 @@ gmx_mdoutf_t init_mdoutf(FILE*                          fplog,
+                     }
+                     break;
+                 case efH5MSM:
+-                    of->h5msm = new gmx::H5msmWriter(filename, top_global.natoms);
++                {
++                    const auto seed = opt2path_optional("-h5msm-template", nfile, fnm);
++                    if (seed && ir->efep != FreeEnergyPerturbationType::No)
++                    {
++                        GMX_THROW(gmx::InconsistentInputError(
++                                "An H5MSM inventory template requires a fixed chemical state."));
++                    }
++                    of->h5msm = new gmx::H5msmWriter(filename,
++                                                      top_global.natoms,
++                                                      seed.value_or(std::filesystem::path()),
++                                                      ftp2fn(efTPR, nfile, fnm));
+                     break;
++                }
+                 default: gmx_incons("Invalid full precision file format");
+             }
+         }
+diff --git a/src/gromacs/mdrun/legacymdrunoptions.h b/src/gromacs/mdrun/legacymdrunoptions.h
+index afb44d085b7f3991768c48c3649368a8154a4c9e..0c369c5ec133ab3d1620a50b361c9a051d8cd1cb 100644
+--- a/src/gromacs/mdrun/legacymdrunoptions.h
++++ b/src/gromacs/mdrun/legacymdrunoptions.h
+@@ -105,6 +105,7 @@ public:
+     //! Filename options to fill from command-line argument values.
+     std::vector<t_filenm> filenames = { { { efTPR, nullptr, nullptr, ffREAD },
+                                           { efTRN, "-o", nullptr, ffWRITE },
++                                          { efH5MSMTemplate, "-h5msm-template", nullptr, ffOPTRD },
+                                           { efCOMPRESSED, "-x", nullptr, ffOPTWR },
+                                           { efCPT, "-cpi", nullptr, ffOPTRD | ffALLOW_MISSING },
+                                           { efCPT, "-cpo", nullptr, ffOPTWR },
+diff --git a/src/gromacs/mdrunutility/handlerestart.cpp b/src/gromacs/mdrunutility/handlerestart.cpp
+index 7c46342a829cc906b8c7290e63828047a979958f..bd18cbaee43edb2672fd467749ca203915da29c5 100644
+--- a/src/gromacs/mdrunutility/handlerestart.cpp
++++ b/src/gromacs/mdrunutility/handlerestart.cpp
+@@ -677,6 +677,10 @@ std::tuple<StartingBehavior, LogFilePtr> handleRestartInner(const bool
+ 
+         const char* trajectory = ftp2fn_null(efTRN, nfile, fnm);
+         const bool h5msmOutput = trajectory != nullptr && fn2ftp(trajectory) == efH5MSM;
++        if (opt2fn_null("-h5msm-template", nfile, fnm) != nullptr && !h5msmOutput)
++        {
++            GMX_THROW(InconsistentInputError("-h5msm-template requires -o with the .h5msm extension."));
++        }
+         if (h5msmOutput)
+         {
+             if (!GMX_USE_HDF5)
