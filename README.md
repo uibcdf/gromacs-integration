@@ -13,22 +13,23 @@ present and creates a separate worktree for the selected revision. Set
 
 ```bash
 (
-    set -eu
+    set -euo pipefail
 
     gromacs_upstream=https://gitlab.com/gromacs/gromacs.git
     gromacs_source="${GROMACS_SOURCE_DIR:-$HOME/repos@others/gromacs}"
-    gromacs_ref="${GROMACS_REVISION:-refs/heads/main}"
+    if [ -n "${GROMACS_REVISION:-}" ]; then
+        gromacs_sha="$GROMACS_REVISION"
+    else
+        gromacs_sha=$(git ls-remote --exit-code "$gromacs_upstream" refs/heads/main | cut -f1)
+    fi
 
     if [ ! -e "$gromacs_source" ]; then
         mkdir -p "$(dirname "$gromacs_source")"
         git clone --filter=blob:none --no-checkout "$gromacs_upstream" "$gromacs_source"
     fi
 
-    git -C "$gromacs_source" fetch --no-tags "$gromacs_upstream" "$gromacs_ref"
-    gromacs_sha=$(git -C "$gromacs_source" rev-parse --verify 'FETCH_HEAD^{commit}')
-    if [ -n "${GROMACS_REVISION:-}" ]; then
-        test "$gromacs_sha" = "$GROMACS_REVISION"
-    fi
+    git -C "$gromacs_source" fetch --no-tags --no-write-fetch-head "$gromacs_upstream" "$gromacs_sha"
+    test "$(git -C "$gromacs_source" rev-parse --verify "$gromacs_sha^{commit}")" = "$gromacs_sha"
 
     gromacs_checkout="${GROMACS_CHECKOUT_DIR:-$HOME/repos@others/gromacs-$gromacs_sha}"
     if [ ! -e "$gromacs_checkout" ]; then
