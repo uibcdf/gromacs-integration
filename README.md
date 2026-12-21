@@ -5,6 +5,16 @@ as the source for integration work. The first control compares TRR and H5MD
 output for the same 187L model using an HDF5-enabled, double-precision build.
 The control is tracked in [MolSysMT #766](https://git.uibcdf.org/MolI/molsysmt/issues/766).
 
+## Current qualification status
+
+| Capability | Evidence |
+| --- | --- |
+| Shared GROMACS with HDF5 enabled | [Ixtlilton baseline](#shared-build-on-ixtlilton) |
+| Self-contained H5MSM and three-route 187L comparison | [Producer, benchmark and MolSysViewer receiving](#three-routes-to-the-same-self-contained-h5msm) |
+| Native TPX 140 from GitLab main | [Native reader and generated TPR](#native-tpx-140-receiving) |
+| Same-file H5MSM restart | [Three successful continuations and five negative controls](#restarting-the-same-h5msm-from-a-checkpoint) using the rebuilt translation units |
+| Full patched GROMACS installation | [Build and acceptance procedure](qualification/ixtlilton-checkpoint-build.md). Full build and shared promotion pending. |
+
 ## Shared build on Ixtlilton
 
 Members of `moli-users` can use GROMACS `2028.0-dev` built from GitLab
@@ -322,8 +332,9 @@ python -B "$integration_checkout/qualification/verify_187l_h5msm_restart.py" \
     "$molsysmt_checkout/molsysmt/data/gromacs/187l.tpr" "$run_dir/restart"
 ```
 
-Run with a MolSysMT source build that accepts TPX 140. To qualify an
-independent rebuild, pass the absolute path to its `bin/gmx_d` as the
+Run with a MolSysMT source build that accepts TPX 140. Follow the
+[full rebuild and qualification procedure](qualification/ixtlilton-checkpoint-build.md)
+to stage an independent executable. Pass the absolute path to its `bin/gmx_d` as the
 first argument to the same control.
 
 ## Native TPX 140 receiving

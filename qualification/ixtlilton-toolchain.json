@@ -1,0 +1,50 @@
+[
+  {
+    "name": "cmake_4.2.3-2ubuntu2_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/c/cmake/cmake_4.2.3-2ubuntu2_amd64.deb",
+    "bytes": 13742846,
+    "sha512": "e11eda5bd12c90cf8ba4bb34bd2730832068f46afc68cba5a909f9bc4b1b34972a8125b76385523c138bae6200c31848deab7cf7219e00a95e923d2a1dc369d0"
+  },
+  {
+    "name": "cmake-data_4.2.3-2ubuntu2_all.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/c/cmake/cmake-data_4.2.3-2ubuntu2_all.deb",
+    "bytes": 2581178,
+    "sha512": "f9cf650d3ee44149bb782b2b9c56fb3105ea4f5b992ad9b73c0bf13150a745a52459205fa45d902ff77a3fae613795e16fb366464b2a9c4ee15c5fcd14c0443e"
+  },
+  {
+    "name": "libfftw3-dev_3.3.10-2fakesync1build3_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/f/fftw3/libfftw3-dev_3.3.10-2fakesync1build3_amd64.deb",
+    "bytes": 2321786,
+    "sha512": "ebe397c0b2f30d84c5f7bacefaadd28eca8f76ef73ad74fc3453492468538115dbbd97992ccd4bee072f8ac4b4778086a8db62d13b423092459706f46288dd6c"
+  },
+  {
+    "name": "libfftw3-double3_3.3.10-2fakesync1build3_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/f/fftw3/libfftw3-double3_3.3.10-2fakesync1build3_amd64.deb",
+    "bytes": 832504,
+    "sha512": "1813e7aa22730c9e8ed322479cda2324285f06be6a41393a48a3268c2a5c0f36c2364e74de4adc5ac330adfaef21f2a7ffbbca5912138e4a0b76923dc0d7b0a0"
+  },
+  {
+    "name": "libhdf5-dev_1.14.6+repack-2_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/universe/h/hdf5/libhdf5-dev_1.14.6%2brepack-2_amd64.deb",
+    "bytes": 3386332,
+    "sha512": "d12ac236eeb0a2b0af2548424846c6039273f229bfe8c987355cb685fee5ab66bfeab0c01a1fabc5aaf9ea20857a40d3527bce8e55dfad6133fc7b616addf6b4"
+  },
+  {
+    "name": "ninja-build_1.13.2-1_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/universe/n/ninja-build/ninja-build_1.13.2-1_amd64.deb",
+    "bytes": 171092,
+    "sha512": "46fca90a4823a88711c1113309295e96a99cb5f86e0c3d4ad90d7a6c2145661033e896b8bfb61f8efffb790d95e387a7b5731536c0501dce3ebbd2192f81007a"
+  },
+  {
+    "name": "libjsoncpp26_1.9.6-5_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/libj/libjsoncpp/libjsoncpp26_1.9.6-5_amd64.deb",
+    "bytes": 84026,
+    "sha512": "55f4eae909e73e0d7b0d1ba89e375b9d133851b49df44e12de31801e2c7a8576dea264b5604389856f4fd4fe7fa0fb9eeee8286c97f6d7b7ac04ee83a545a277"
+  },
+  {
+    "name": "librhash1_1.4.6-1.1_amd64.deb",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/r/rhash/librhash1_1.4.6-1.1_amd64.deb",
+    "bytes": 132514,
+    "sha512": "5cf54d7a184fa525eb598de00f33e6c16c947e935844271d00175300c95dec7bd325e5a5e6bfc2483d764288cab1bd6f6e649ea9845175e7e2ca0f89df1db528"
+  }
+]
