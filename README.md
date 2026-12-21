@@ -36,6 +36,67 @@ See [MolI #107](https://git.uibcdf.org/MolI/MolI/issues/107),
 [MolI-Infraestructura #17](https://git.uibcdf.org/MolI/MolI-Infraestructura/issues/17)
 and [MolI-git #56](https://git.uibcdf.org/MolI/MolI-git/issues/56).
 
+## Reproducing the 187L trajectory comparison
+
+Use the shared double-precision executable above and the 187L TPR from
+MolSysMT revision [35842b74e](https://git.uibcdf.org/MolI/molsysmt/src/commit/35842b74efcce0f2bf06016541404d91137b7e3d).
+Run from an environment that imports that MolSysMT checkout with its Rust
+extension, h5py and Recorda. Set the two checkout paths and use a private
+scratch directory.
+
+```bash
+integration_checkout=/path/to/gromacs-integration
+molsysmt_checkout=/path/to/molsysmt
+gromacs_prefix=/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-hdf5-double
+run_dir=$(mktemp -d "/fast_data_2/scratch/$(id -un)/gromacs-187l-io.XXXXXXXX")
+mkdir "$run_dir/recorda" "$run_dir/tmp"
+(
+    cd "$molsysmt_checkout"
+    export RECORDA_JOURNAL_DIR="$run_dir/recorda" TMPDIR="$run_dir/tmp"
+    export PYTHONPATH="$molsysmt_checkout"
+    export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+    python -B "$integration_checkout/benchmarks/compare_187l_trajectory_formats.py" \
+        "$gromacs_prefix/bin/gmx_d" molsysmt/data/gromacs/187l.tpr "$run_dir/results"
+)
+```
+
+The comparison runs two ordered pairs of 200 steps on one CPU thread,
+reversing the format order in the second pair. It compares all 21 saved
+samples in each pair and measures warm-cache transfer into an uncompressed
+H5MSM with the fixed TPR topology and chemical state. The H5MSM carries
+positions, box, time and step. Forces are checked in the original
+trajectories. The GROMACS wall-cycle output includes common trajectory work
+such as XTC. Each writer uses its native buffering and each closed file
+is synced in a separate measured operation.
+
+The shared receipt is under
+`/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-io-20261221`.
+It includes the exact result JSON, GROMACS logs, the first pair of binary
+trajectories, one H5MSM, Recorda journals and the pytest-receptor artifact.
+
+## Direct H5MSM output experiment
+
+Start from the pinned GitLab revision above. The full-precision dispatch in
+[`mdoutf.cpp`](https://gitlab.com/gromacs/gromacs/-/blob/05a553da8ab70cec2657bb669adbc3927ba42d64/src/gromacs/mdlib/mdoutf.cpp)
+owns the output file and receives already-collected whole-system positions,
+the cell, the step and time. Use the full-precision output registry in
+[`filetypes.cpp`](https://gitlab.com/gromacs/gromacs/-/blob/05a553da8ab70cec2657bb669adbc3927ba42d64/src/gromacs/fileio/filetypes.cpp)
+to make that route explicit. The first file can contain the H5MSM 1.0
+Structures layer alone and preserve the complete particle order. Use the same
+coordinate-only TPR for both formats and reject requests to write forces or
+velocities until those fields are supported. MolSysMT supplies the matching
+TPR inventory in the receiving control.
+
+For a first single-process experiment, create a new file and check public
+iteration against its TRR control. Update the committed row count only after
+all four datasets have been written. Check incomplete output and restart
+with a fresh part first. Reject same-file append before changing existing
+outputs in that experiment. The existing
+[H5MD append path](https://gitlab.com/gromacs/gromacs/-/blob/05a553da8ab70cec2657bb669adbc3927ba42d64/src/gromacs/fileio/h5md/h5md.cpp)
+reopens HDF5 datasets against the checkpoint step. H5MSM needs dataset-aware
+rollback to a common row before it can support same-file restart.
+[MolSysMT #766](https://git.uibcdf.org/MolI/molsysmt/issues/766).
+
 ## Getting a pinned GROMACS checkout
 
 Run the following in Bash. It uses the clone in `~/repos@others/gromacs` if
