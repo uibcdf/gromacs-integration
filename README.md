@@ -12,8 +12,8 @@ The control is tracked in [MolSysMT #766](https://git.uibcdf.org/MolI/molsysmt/i
 | Shared GROMACS with HDF5 enabled | [Ixtlilton baseline](#shared-build-on-ixtlilton) |
 | Self-contained H5MSM and three-route 187L comparison | [Producer, benchmark and MolSysViewer receiving](#three-routes-to-the-same-self-contained-h5msm) |
 | Native TPX 140 from GitLab main | [Native reader and generated TPR](#native-tpx-140-receiving) |
-| Same-file H5MSM restart | [Three successful continuations and five negative controls](#restarting-the-same-h5msm-from-a-checkpoint) using the rebuilt translation units |
-| Full patched GROMACS installation | [Build and acceptance procedure](qualification/ixtlilton-checkpoint-build.md). Full build and shared promotion pending. |
+| Same-file H5MSM restart | [Three successful continuations and five negative controls](#restarting-the-same-h5msm-from-a-checkpoint) with the complete rebuilt executable |
+| Full patched GROMACS installation | [Qualified Ixtlilton prefix and receipt](#full-restart-build-on-ixtlilton) |
 
 ## Shared build on Ixtlilton
 
@@ -313,12 +313,11 @@ The five negative controls covered a damaged retained row, a shortened
 prefix, a substituted trajectory, a different TPR and a change of output
 format. Each left the existing outputs byte for byte.
 
-The runtime qualification linked the four rebuilt translation units
-against the previously qualified library for the same upstream revision,
-using its original executable. The shared receipt preserves both libraries'
-identities, the patch, the wrapper, one reference trajectory, one recovered
-output and the Recorda journals. A full rebuilt shared prefix is pending.
-The receipt is under
+The first runtime qualification linked four rebuilt translation units
+against the shared library for the same upstream revision and used its
+original executable. That receipt preserves both libraries' identities,
+the patch, the wrapper, one reference trajectory, one recovered output
+and the Recorda journals. It remains available under
 `/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-h5msm-restart-20261221`.
 
 ```bash
@@ -336,6 +335,48 @@ Run with a MolSysMT source build that accepts TPX 140. Follow the
 [full rebuild and qualification procedure](qualification/ixtlilton-checkpoint-build.md)
 to stage an independent executable. Pass the absolute path to its `bin/gmx_d` as the
 first argument to the same control.
+
+### Full restart build on Ixtlilton
+
+On 21 December 2026 the complete executable and library were built from
+GitLab `05a553da8ab70cec2657bb669adbc3927ba42d64` and the three patches
+pinned in integration revision `bacef9ebbbe81288de51659388b07502d883a623`. The receiving run used
+MolSysMT checkout `b4f7b18eb1432a79005c70446beb98e9ffa1987f` with the Rust extension
+built from `e496305053fc2d3cbc035ecb9c5b560fe5dc3107` on Linux/Python 3.14.10. The
+standalone executable passed all three continuations and five negative
+controls described above. The three trajectories retained their inodes,
+with exact positions, cells and times at every requested step. The two
+self-contained outputs retained all 38,280 atoms, 26,419 bonds and state
+0. The MolSysMT regression passed 1,571 tests with pytest-receptor.
+
+Members of `moli-users` can use the independent CPU, double-precision
+build with HDF5 1.14.6 in the versioned prefix.
+
+```bash
+gromacs_prefix=/fast_data_2/MolI/gromacs-integration/local_data/builds/05a553da8-h5msm-766-restart-double
+env -i PATH=/usr/bin:/bin LC_ALL=C "$gromacs_prefix/bin/gmx_d" --version
+(cd "$gromacs_prefix" && sha256sum --quiet -c SHA256SUMS)
+```
+
+The shared executable reports its own data prefix and resolves its
+GROMACS and FFTW libraries there. This prefix uses the host HDF5 runtime.
+The [build and receiving recipe](qualification/ixtlilton-checkpoint-build.md)
+uses the same input TPR and template as the first run. The input hashes,
+receipt, reference TRR, one recovered H5MSM, test reports and
+relocated Recorda journal index are under
+`/fast_data_2/MolI/gromacs-integration/local_data/benchmarks/187l-h5msm-full-restart-20261221`.
+[MolSysMT #766](https://git.uibcdf.org/MolI/molsysmt/issues/766).
+
+The local patch adds a compiled output type at the full-precision
+`mdrun` dispatch and extends checkpoint bookkeeping for H5MSM. The
+qualified scope is one CPU rank and a fixed chemical state with positions,
+cell, time and step. The optional template supplies the stable topology
+and projected bond/state inventory. Velocities, forces and the complete
+TPR parameter tables remain outside this profile. Keep the three layers
+versioned together and replay the reader and restart controls when moving
+to another GitLab revision. Any upstream discussion should establish how
+GROMACS wants to support additional trajectory formats and own their
+checkpoint data.
 
 ## Native TPX 140 receiving
 

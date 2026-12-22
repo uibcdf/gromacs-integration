@@ -1,10 +1,10 @@
 # Rebuild and qualify GROMACS H5MSM checkpoint recovery on Ixtlilton
 
 Use this procedure to build the complete GROMACS executable and library from
-the three H5MSM patches. The [187L restart receipt](../README.md#restarting-the-same-h5msm-from-a-checkpoint)
-covers the four rebuilt translation units linked against the shared library
-of the same GitLab revision. The full installation remains pending until
-the rebuilt executable passes the same control.
+the three H5MSM patches. The [qualified shared prefix and receipt](../README.md#full-restart-build-on-ixtlilton)
+record the 21 December 2026 replay with the complete standalone
+executable. The preceding linked-library replay remains available for
+comparison through the same README section.
 
 Use the [Ixtlilton coordination procedure](https://git.uibcdf.org/MolI/MolI-Infraestructura/src/branch/main/operations/ixtlilton-local-ci.md)
 for the build slot and its end time. Set the two checkout paths and use a
